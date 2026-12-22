@@ -122,8 +122,7 @@ class CandidateIngestion:
 
     async def _ingest(self, db: AsyncSession, *, store_only: bool) -> tuple[dict[str, int], dict[str, dict]]:
         selected = {}
-        # Candidates run under the control state current at ingestion; a link committed before
-        # an endpoint takes its document lock refuses that stream with link_not_ready.
+        # Preflight ingests in a private snapshot that never commits, so the snapshot's own value passes.
         control_seq = await db.scalar(select(Device.control_link_seq).where(Device.id == self.device_id))
         if control_seq is None:
             raise api_error(404, "not_found", "Device not found")

@@ -76,8 +76,8 @@ New endpoints introduced in Phase 2:
 
 Extended:
 
-- `PUT /api/v1/devices/{id}/scope` body now also carries `auto_apply`
-  (Phase 2, optional, default `false`).
+- `PUT /api/v1/netbox-devices/{id}/link` (#1930) is the only writer of the device's scope,
+  settings (`auto_apply`, `sync_before_apply`) and management addresses.
 - `GET /api/v1/devices/{id}/interfaces` `attrs` now carries `intent_value`,
   `last_apply_at`, `last_apply_error` (null in Phase 1).
 - `compliance_status` enum gains `accepted`, `deploying`, `apply_failed`.
@@ -160,7 +160,7 @@ parallel names (`adapter_bearer_token`, `api_token`, `bearer_token`, etc.).
   Codes: `unauthorized`, `not_found`, `validation_error`, `nso_unreachable`,
   `netbox_unreachable`, `conflict`, `internal`.
 - Concurrency is heterogeneous. `DeviceClaim` permits one executing device job at
-  a time. Sync, sync-from-NSO, detect-drift, connect, and sync-notify return `409`
+  a time. Sync, sync-from-NSO, detect-drift, and connect return `409`
   only for a queued job of the same requested type; running jobs permit successors.
   Force-removal always creates a distinct job and does not deduplicate by scope.
   Manual Apply returns `200` before its active-job check when nothing is promotable;

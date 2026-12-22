@@ -772,8 +772,7 @@ async def upsert_failover_ips(
     hysteresis that threshold exists to provide was spent on the address that is gone.
 
     Does NOT create a row when there is nothing to store (both IPs None and no existing
-    row) — so the per-device scope reconcile doesn't litter empty rows for devices an
-    older plugin reports without IPs.
+    row), so a link for a device without management addresses writes no empty row.
 
     While the device is active on OOB, its stored OOB address is also the address NSO is
     dialing. A conflicting report cannot replace that address or promote it into the

@@ -147,9 +147,8 @@ class Device(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=func.now(), onupdate=func.now())
 
-    # Both identities are enforced in the DATABASE, not just by onboard_device's select-then-
-    # insert: two concurrent onboards can both find nothing and both insert, and the duplicates
-    # are permanent — the scope reconcile keys ownership by netbox_device_id and so keeps both.
+    # Both identities are enforced in the DATABASE: two concurrent writers (a provision mapping, a
+    # link) can both find nothing and both insert, and only these constraints decide the race.
     # netbox_device_id is unique only where non-null (a device provisioned into NSO without a
     # NetBox link is a legitimate leftover, and several may exist).
     __table_args__ = (
@@ -914,9 +913,8 @@ def _validate_outcome_catalog(_mapper, _connection, outcome: RowOutcome) -> None
 class DeviceSettings(Base):
     """Per-device settings from the plugin's NSODeviceManagement model (Phase 2).
 
-    Written by ``PUT /devices/{id}/scope`` (the ``auto_apply`` field) and
-    refreshed by the scope reconciler.  Kept separate from ``Device`` so all
-    plugin-sourced settings are obviously plugin-sourced.
+    Written only by the link (``PUT /api/v1/netbox-devices/{id}/link``, #1930). Kept separate
+    from ``Device`` so all plugin-sourced settings are obviously plugin-sourced.
     """
 
     __tablename__ = "device_settings"
