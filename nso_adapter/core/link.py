@@ -32,6 +32,7 @@ from typing import Any
 import structlog
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nso_adapter.config import get_config
@@ -83,6 +84,8 @@ LINK_REQUEST_BUDGET_S = 20.0
 _LINK_LOCK_TIMEOUT_MS = 3_000
 #: The claim release waits for the explicit cancel of a cancelled effect to take effect.
 RELEASE_LOCK_TIMEOUT_MS = 6_000
+#: The explicit cancel of a cancelled effect is best effort within this bound.
+_CANCEL_BOUND_S = 2.0
 #: Retirements wait briefly for a busy device and rely on the plugin's backoff (v2 r4 change 5).
 RETIREMENT_CLAIM_WAIT_S = 1.0
 #: Lock timeout, deadlock and statement timeout: the pass ended with nothing written.
@@ -340,14 +343,31 @@ async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistratio
 async def _cancel_backend(pid: int, backend_start: datetime) -> None:
     """End the cancelled effect's statement on the server, also when the driver's cancel request was lost.
 
-    The backend start time keeps a reused process id from being cancelled.
+    Best effort within a short bound: the answer stays ``retry``, and the link-claim reaper
+    clears a claim the release could not. The backend start time keeps a reused process id
+    from being cancelled.
     """
-    async with session() as db:
-        cancelled = await db.scalar(
-            text("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = :pid AND backend_start = :started"),
-            {"pid": pid, "started": backend_start},
-        )
-        await db.rollback()
+    cancelled = None
+    failure: str | None = None
+    try:
+        async with asyncio.timeout(_CANCEL_BOUND_S):
+            async with session() as db:
+                cancelled = await db.scalar(
+                    text(
+                        "SELECT pg_cancel_backend(pid) FROM pg_stat_activity "
+                        "WHERE pid = :pid AND backend_start = :started"
+                    ),
+                    {"pid": pid, "started": backend_start},
+                )
+                await db.rollback()
+    except TimeoutError:
+        failure = "timeout"
+    except PoolTimeoutError:
+        failure = "pool_timeout"
+    except (DBAPIError, OSError) as exc:
+        failure = type(exc).__name__
+    if failure is not None:
+        logger.warning("link.backend_cancel_failed", reason=failure)
     logger.warning("link.budget_exhausted", budget_s=LINK_REQUEST_BUDGET_S, backend_cancelled=bool(cancelled))
 
 

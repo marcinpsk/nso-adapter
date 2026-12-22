@@ -907,7 +907,12 @@ request is lost. The transaction rolls back, the claims are released and the ans
 `409 retry`. After the budget come only the driver's close of the cancelled connection (at
 most 2 s), that one cancel call, the claim release, which waits at most 6 s for its claim
 row lock, and the commit of a completed request. So one request takes at most 20 s + 2 s +
-one cancel call + 6 s, which is below the plugin's default client timeout of 30 s. A long device history does not shorten this: no statement of the link
+2 s for the cancel call + 6 s, which is below the plugin's default client timeout of 30 s.
+The cancel call is best effort: when it fails or passes its 2 s, the answer is still `409
+retry`, and a claim the release could not clear is cleared by the reaper (below).
+This worst case assumes a free pool connection for the cancel call and the claim release.
+The explicit cancel assumes direct database connections: a session-mode pooler keeps the
+process id and backend start time across client sessions. A long device history does not shorten this: no statement of the link
 transaction has its own statement bound beyond the family fences of a bind.
 
 A link claim that is still stranded after that (the release met an error) is cleared by the

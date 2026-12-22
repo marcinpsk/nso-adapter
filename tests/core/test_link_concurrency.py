@@ -592,3 +592,59 @@ async def test_a_cancelled_effect_is_ended_even_when_its_cancel_request_is_lost(
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
     assert await _claim_rows() == []
     assert await scope_of(device_id) == ["description"]
+
+
+@pytest.mark.parametrize("failure", ["pool_timeout", "hang"])
+async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_nso, rival_engine, monkeypatch, failure):
+    """The cancel's pool checkout times out or hangs; the request still answers retry within its bound."""
+    import contextlib
+
+    from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+    from structlog.testing import capture_logs
+
+    import nso_adapter.core.link as link
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "cancel-fails"))).json()["device_id"]
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    cancelling = asyncio.Event()
+    real_cancel, real_session = link._cancel_backend, link.session
+
+    async def cancel_marked(pid, backend_start):
+        cancelling.set()
+        try:
+            await real_cancel(pid, backend_start)
+        finally:
+            cancelling.clear()
+
+    @contextlib.asynccontextmanager
+    async def hanging_checkout():
+        await asyncio.sleep(30)
+        yield None
+
+    def checkout():
+        if not cancelling.is_set():
+            return real_session()
+        if failure == "hang":
+            return hanging_checkout()
+        raise PoolTimeoutError("QueuePool limit reached, connection timed out")
+
+    monkeypatch.setattr(link, "_cancel_backend", cancel_marked)
+    monkeypatch.setattr(link, "session", checkout)
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as fence_holder:
+        await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
+        started = time.monotonic()
+        with capture_logs() as logs:
+            resp = await asyncio.wait_for(
+                put_link(client, 10, 6, link_body(1, "cancel-fails", attributes=("mtu",))), timeout=10
+            )
+        elapsed = time.monotonic() - started
+        await fence_holder.rollback()
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert elapsed < 1.0 + 2.0 + 2.0
+    failed = [record for record in logs if record["event"] == "link.backend_cancel_failed"]
+    assert [record["reason"] for record in failed] == ["timeout" if failure == "hang" else "pool_timeout"]
+    assert await _claim_rows() == []
+    assert await scope_of(device_id) == ["description"]
