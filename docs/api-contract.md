@@ -900,13 +900,15 @@ and waits for no claim.
 
 **Duration.** One request spends at most **20 s** before its commit: the claim wait (the
 intent-claim wait, 5 s by default, for a bind; about 1 s for a retirement), every pass and
-every lock wait count against this one budget. Every statement of the transaction is also
-bounded at 4 s by the server, so the backend of a cancelled transaction ends within 4 s
-even when its cancel request is lost. When the budget runs out before the commit, the
-transaction rolls back, the claims are released and the answer is `409 retry`. Only the
-commit and the claim release follow the budget, and the release waits at most 6 s for its
-claim row lock (the 4 s statement bound plus a margin). So one request takes at most
-20 s + 6 s + one commit, which is below the plugin's default client timeout of 30 s.
+every lock wait count against this one budget. When the budget runs out before the commit,
+the adapter cancels the transaction, then cancels its database backend explicitly
+(`pg_cancel_backend`), so the backend ends at once even when the driver's own cancel
+request is lost. The transaction rolls back, the claims are released and the answer is
+`409 retry`. After the budget come only the driver's close of the cancelled connection (at
+most 2 s), that one cancel call, the claim release, which waits at most 6 s for its claim
+row lock, and the commit of a completed request. So one request takes at most 20 s + 2 s +
+one cancel call + 6 s, which is below the plugin's default client timeout of 30 s. A long device history does not shorten this: no statement of the link
+transaction has its own statement bound beyond the family fences of a bind.
 
 A link claim that is still stranded after that (the release met an error) is cleared by the
 next reaper tick (every 5 minutes by default) once it is 120 s old, instead of after the

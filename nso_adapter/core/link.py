@@ -17,7 +17,7 @@ scope, settings and addresses, and job admission last. The claims are released i
 effect transaction. A pass whose targets moved outside the held claims rolls back, releases
 every claim and starts again. A replay or a stale request is answered from a lock-free read
 before any claim, and one request never spends more than ``LINK_REQUEST_BUDGET_S`` before
-its commit.
+its commit: at the budget the effect is cancelled, and its backend is cancelled explicitly.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from ipaddress import IPv4Address, IPv6Address
 from typing import Any
 
@@ -57,7 +58,7 @@ from nso_adapter.core.link_fence import (
     stored_result,
 )
 from nso_adapter.store import outcome_store
-from nso_adapter.store.db import ABSORBED_SPAN_STATEMENT_TIMEOUT_MS, _violated_constraint, session
+from nso_adapter.store.db import _violated_constraint, session
 from nso_adapter.store.device_settle import create_counter
 from nso_adapter.store.models import (
     Device,
@@ -80,10 +81,8 @@ _PASSES = 3
 LINK_REQUEST_BUDGET_S = 20.0
 #: The server bound of one lock wait inside an effect transaction.
 _LINK_LOCK_TIMEOUT_MS = 3_000
-#: The server bound of every effect statement: a cancelled effect's backend ends within it.
-_EFFECT_STATEMENT_TIMEOUT_MS = ABSORBED_SPAN_STATEMENT_TIMEOUT_MS
-#: The claim release outlasts a cancelled effect that still holds the claim row lock.
-RELEASE_LOCK_TIMEOUT_MS = _EFFECT_STATEMENT_TIMEOUT_MS + 2_000
+#: The claim release waits for the explicit cancel of a cancelled effect to take effect.
+RELEASE_LOCK_TIMEOUT_MS = 6_000
 #: Retirements wait briefly for a busy device and rely on the plugin's backoff (v2 r4 change 5).
 RETIREMENT_CLAIM_WAIT_S = 1.0
 #: Lock timeout, deadlock and statement timeout: the pass ended with nothing written.
@@ -236,14 +235,8 @@ async def _release(claims: list[ClaimRegistration]) -> None:
         await release_claim(reg, lock_timeout_ms=RELEASE_LOCK_TIMEOUT_MS)
 
 
-async def _bound_effect(db: AsyncSession) -> None:
-    """Bound every lock wait and every statement of the effect transaction at the server."""
-    await db.execute(text(f"SET LOCAL lock_timeout = '{_LINK_LOCK_TIMEOUT_MS}ms'"))
-    await db.execute(text(f"SET LOCAL statement_timeout = '{_EFFECT_STATEMENT_TIMEOUT_MS}ms'"))
-
-
 async def _begin_effect(db: AsyncSession, claims: list[ClaimRegistration]) -> None:
-    await _bound_effect(db)
+    await db.execute(text(f"SET LOCAL lock_timeout = '{_LINK_LOCK_TIMEOUT_MS}ms'"))
     for reg in claims:
         await lock_claim(db, reg)
 
@@ -320,6 +313,9 @@ async def _run_passes(effect, discover, claim_wait_s: float) -> Any:
 
 async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistration], deadline: float) -> Any:
     """Return ``(answer, write)``, or None when the pass must restart with nothing written."""
+    backend = (
+        await db.execute(text("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()"))
+    ).one()
     budget_spent = False
     try:
         async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
@@ -336,9 +332,23 @@ async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistratio
             raise
         logger.info("link.pass_restarted", reason="transient", sqlstate=sqlstate)
     if budget_spent:
-        logger.warning("link.budget_exhausted", budget_s=LINK_REQUEST_BUDGET_S)
+        await _cancel_backend(backend.pid, backend.backend_start)
         raise LinkRetry("the link request used its whole budget")
     return None
+
+
+async def _cancel_backend(pid: int, backend_start: datetime) -> None:
+    """End the cancelled effect's statement on the server, also when the driver's cancel request was lost.
+
+    The backend start time keeps a reused process id from being cancelled.
+    """
+    async with session() as db:
+        cancelled = await db.scalar(
+            text("SELECT pg_cancel_backend(pid) FROM pg_stat_activity WHERE pid = :pid AND backend_start = :started"),
+            {"pid": pid, "started": backend_start},
+        )
+        await db.rollback()
+    logger.warning("link.budget_exhausted", budget_s=LINK_REQUEST_BUDGET_S, backend_cancelled=bool(cancelled))
 
 
 # ── bind ─────────────────────────────────────────────────────────────────────
@@ -402,7 +412,6 @@ async def _bind_effect(
         logger.warning("link.bind_refused", reason=reason, netbox_device_id=request.netbox_device_id)
     else:
         created, winner = await _admit_sync(db, result["device_id"])
-        await _bound_effect(db)  # admission raises the statement bound for its winner lock
         result["sync_job_id"] = created if created is not None else winner
         set_key(link, LinkKey(management_key=request.management_key))
     advance(head, request.seq, request.op, result)

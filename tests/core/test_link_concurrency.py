@@ -432,29 +432,6 @@ async def test_a_claim_release_outlasts_a_cancelled_effect_that_ends_within_its_
     assert finished[0] - started < 1.0 + link.RELEASE_LOCK_TIMEOUT_MS / 1000 + 1.0
 
 
-@pytest.mark.parametrize("operation", ["bind", "retire"])
-async def test_every_effect_statement_runs_under_the_statement_bound(adapter_client_with_nso, monkeypatch, operation):
-    """The last statements of the effect, after job admission raised its own timeout, still carry the bound."""
-    import nso_adapter.core.link as link
-
-    client = adapter_client_with_nso
-    await put_link(client, 10, 5, link_body(1, "statement-bound"))  # leaves a queued sync to admit against
-    real_drop = link._drop_claims
-    bounds: list[str] = []
-
-    async def drop_and_read_bound(db, claims):
-        bounds.append(await db.scalar(sa.text("SHOW statement_timeout")))
-        await real_drop(db, claims)
-
-    monkeypatch.setattr(link, "_drop_claims", drop_and_read_bound)
-    if operation == "bind":
-        resp = await put_link(client, 10, 6, link_body(1, "statement-bound", attributes=("mtu",)))
-    else:
-        resp = await delete_link(client, 10, 6, retire_body(31, 1, mkey(1)))
-    assert resp.status_code == 200, resp.text
-    assert bounds == ["4s"]
-
-
 async def test_the_reaper_clears_a_stranded_link_claim_long_before_other_claims(adapter_client_with_nso):
     from datetime import UTC, datetime, timedelta
 
@@ -487,3 +464,131 @@ async def test_the_reaper_clears_a_stranded_link_claim_long_before_other_claims(
     assert await _claim_rows() == [pushing]
     await release_claim(intent_claim)
     assert link_claim is not None
+
+
+# ── round 4: a device with a long history can be retired ────────────────────
+
+_HISTORY_ROWS = 200_000
+#: Other devices' current pointers: each history row's delete checks them (no index on attempt_id).
+_PEER_DEVICES, _PEER_FAMILIES = 40, 25
+
+
+async def _seed_refresh_history(device_id: int, rows: int) -> None:
+    """Insert *rows* refresh outcomes for the device, and a production-sized pointer table."""
+    async with session() as db:
+        await db.execute(
+            sa.text(
+                "INSERT INTO refresh_outcome (device_id, family, refresh_source, source_epoch, read_outcome, "
+                "started_at, result, succeeded, completed_at) "
+                "SELECT :device_id, 'interface_ip', 'poll', 1, 'present', now(), 'replaced', true, now() "
+                "FROM generate_series(1, :rows)"
+            ),
+            {"device_id": device_id, "rows": rows},
+        )
+        await db.execute(
+            sa.text(
+                "INSERT INTO refresh_outcome_pointer (device_id, family, attempt_id, updated_at) "
+                "SELECT :device_id, 'interface_ip', max(id), now() FROM refresh_outcome WHERE device_id = :device_id"
+            ),
+            {"device_id": device_id},
+        )
+        await db.execute(
+            sa.text(
+                "INSERT INTO devices (nso_instance, nso_device_name, netbox_device_id, source_epoch, mapping_status, "
+                "control_link_seq, created_at, updated_at) "
+                "SELECT 'nso-dev', 'history-peer-' || g, 1000 + g, 1, 'mapped', 0, now(), now() "
+                "FROM generate_series(1, :peers) AS g"
+            ),
+            {"peers": _PEER_DEVICES},
+        )
+        await db.execute(
+            sa.text(
+                "INSERT INTO refresh_outcome (device_id, family, refresh_source, source_epoch, read_outcome, started_at) "
+                "SELECT d.id, 'f' || f, 'poll', 1, 'present', now() "
+                "FROM devices AS d CROSS JOIN generate_series(1, :families) AS f "
+                "WHERE d.nso_device_name LIKE 'history-peer-%'"
+            ),
+            {"families": _PEER_FAMILIES},
+        )
+        await db.execute(
+            sa.text(
+                "INSERT INTO refresh_outcome_pointer (device_id, family, attempt_id, updated_at) "
+                "SELECT device_id, family, id, now() FROM refresh_outcome WHERE device_id <> :device_id"
+            ),
+            {"device_id": device_id},
+        )
+        await db.commit()
+
+
+async def test_a_device_with_a_long_history_is_retired(adapter_client_with_nso):
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "long-history"))).json()["device_id"]
+    await _seed_refresh_history(device_id, _HISTORY_ROWS)
+
+    started = time.monotonic()
+    resp = await delete_link(client, 10, 6, retire_body(31, 1, mkey(1)))
+    elapsed = time.monotonic() - started
+
+    assert resp.status_code == 200, f"{resp.text} after {elapsed:.1f} s"
+    assert resp.json() == {"outcome": "retired", "device_id": device_id, "link_seq": 6}
+    assert await device_row(device_id) is None
+    async with session() as db:
+        history = await db.scalar(
+            sa.text("SELECT count(*) FROM refresh_outcome WHERE device_id = :id"), {"id": device_id}
+        )
+        pointers = await db.scalar(
+            sa.text("SELECT count(*) FROM refresh_outcome_pointer WHERE device_id = :id"), {"id": device_id}
+        )
+    assert (history, pointers) == (0, 0)
+
+
+async def test_a_cancelled_effect_is_ended_even_when_its_cancel_request_is_lost(
+    adapter_client_with_nso, rival_engine, monkeypatch
+):
+    """The driver's CancelRequest never reaches the server; the adapter cancels the backend itself."""
+    import asyncpg.connect_utils
+    from structlog.testing import capture_logs
+
+    import nso_adapter.core.link as link
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "lost-cancel"))).json()["device_id"]
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    monkeypatch.setattr(link, "_LINK_LOCK_TIMEOUT_MS", 20_000)
+
+    async def lost_cancel_request(**_kwargs):
+        return None  # the network drops the CancelRequest
+
+    monkeypatch.setattr(asyncpg.connect_utils, "_cancel", lost_cancel_request)
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with rival_engine.connect() as probe, maker() as fence_holder:
+        await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
+        started = time.monotonic()
+        with capture_logs() as logs:
+            bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "lost-cancel", attributes=("mtu",))))
+            await _wait_for_lock_wait(rival_engine)
+            effect_pid = await probe.scalar(
+                sa.text(
+                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            )
+            resp = await asyncio.wait_for(bind, timeout=15)
+        elapsed = time.monotonic() - started
+        gone_by = time.monotonic() + 2.0
+        while time.monotonic() < gone_by:
+            await probe.rollback()  # pg_stat_activity is a snapshot per transaction
+            alive = await probe.scalar(
+                sa.text("SELECT count(*) FROM pg_stat_activity WHERE pid = :pid"), {"pid": effect_pid}
+            )
+            if not alive:
+                break
+            await asyncio.sleep(0.05)
+        await fence_holder.rollback()
+    # The driver closes the cancelled connection within its own 2 s; the rival held the lock for longer.
+    assert elapsed < 1.0 + 2.0 + 2.0
+    assert alive == 0
+    exhausted = [record for record in logs if record["event"] == "link.budget_exhausted"]
+    assert [record.get("backend_cancelled") for record in exhausted] == [True]
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert await _claim_rows() == []
+    assert await scope_of(device_id) == ["description"]
