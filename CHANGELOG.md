@@ -2,6 +2,90 @@
 
 <!-- version list -->
 
+## v1.21.1 (2026-12-22)
+
+### Bug Fixes
+
+- **ci**: Run the PR title check on pull_request
+  ([`612b2e5`](https://github.com/marcinpsk/nso-adapter/commit/612b2e5719bc1d3c1a1e3d1bd2ff01fd54cb5180))
+
+- **ci**: Test on the image's Python 3.15 and drop the CI certificate flag
+  ([`a30a062`](https://github.com/marcinpsk/nso-adapter/commit/a30a062a92f1871c1488060132ff8f89d0077638))
+
+### Chores
+
+- **ci**: Bump amannn/action-semantic-pull-request
+  ([`8415841`](https://github.com/marcinpsk/nso-adapter/commit/8415841808994c15f518f596c7416612fa37cc99))
+
+- **ci**: Bump astral-sh/setup-uv
+  ([`905a2be`](https://github.com/marcinpsk/nso-adapter/commit/905a2bede119b52352a1f39af1ebdab669a94286))
+
+- **ci**: Bump https://github.com/astral-sh/ruff-pre-commit
+  ([`6ea3b96`](https://github.com/marcinpsk/nso-adapter/commit/6ea3b96a4c5dc9f60473feb315a761f40e3df977))
+
+- **ci**: Bump https://github.com/astral-sh/ruff-pre-commit
+  ([`3afd4b5`](https://github.com/marcinpsk/nso-adapter/commit/3afd4b5d9ab5ea9f5edda32bbc4504d9c004e504))
+
+- **ci**: Bump https://github.com/astral-sh/ruff-pre-commit
+  ([`bebddee`](https://github.com/marcinpsk/nso-adapter/commit/bebddee5002d5a27685a3554a79131c73fa38b9b))
+
+- **ci**: Bump the actions group with 2 updates
+  ([`8a3140d`](https://github.com/marcinpsk/nso-adapter/commit/8a3140dcccab5cd8a879de0e3121bdd649539fdf))
+
+- **ci**: Bump the actions group with 2 updates
+  ([`d92d385`](https://github.com/marcinpsk/nso-adapter/commit/d92d3855ff3db3952b17715a2904ca6e715e0f96))
+
+- **deps**: Bump filelock from 4.2.1 to 4.3.0
+  ([`6c35327`](https://github.com/marcinpsk/nso-adapter/commit/6c35327ef1400f4d43a8ed88a33b55805c4c192b))
+
+- **deps**: Bump httptools to 0.9.0 and uvloop to 0.23.0
+  ([`b4afc46`](https://github.com/marcinpsk/nso-adapter/commit/b4afc46069e64996621ab2f847852bf57e939bc3))
+
+- **deps**: Bump opentelemetry-api from 1.45.1 to 1.45.2
+  ([`a382c49`](https://github.com/marcinpsk/nso-adapter/commit/a382c497af52820caf9408c7d5a342b76e1232c3))
+
+- **deps**: Bump opentelemetry-api to 1.45.2
+  ([`23db481`](https://github.com/marcinpsk/nso-adapter/commit/23db481d97ffa60ad4fe1b5ee8c1685cc23c8e57))
+
+- **deps**: Bump packaging
+  ([`51e84d0`](https://github.com/marcinpsk/nso-adapter/commit/51e84d024dcc387936a828675755d7dc3c049949))
+
+- **deps**: Bump postgres from 18-alpine to 19-alpine
+  ([`e29ede2`](https://github.com/marcinpsk/nso-adapter/commit/e29ede2f3bbd006b6e75ddc96daebc2f8b8c9925))
+
+- **deps**: Bump python from 3.14-slim to 3.15-slim
+  ([`ac96d07`](https://github.com/marcinpsk/nso-adapter/commit/ac96d0738428df36f25f84f71a110c914f167fe4))
+
+- **deps**: Bump the python-minor-patch group across 1 directory with 5 updates
+  ([`b776b6a`](https://github.com/marcinpsk/nso-adapter/commit/b776b6add0de1b8673a89027c953192701a34baf))
+
+- **deps**: Bump the python-minor-patch group with 2 updates
+  ([`6710085`](https://github.com/marcinpsk/nso-adapter/commit/671008545ed79ccc23ef2f1deba66cb5679ab598))
+
+- **deps**: Bump the python-minor-patch group with 4 updates
+  ([`6d27347`](https://github.com/marcinpsk/nso-adapter/commit/6d27347e49c6d1394da0d9c6f70795c1ae9220b7))
+
+- **deps**: Bump the python-minor-patch group with 4 updates
+  ([`f713541`](https://github.com/marcinpsk/nso-adapter/commit/f71354114aae39d283e4eccd3948090d15edfd33))
+
+- **deps**: Bump types-pyyaml from 6.0.12.20261030 to 6.0.12.20261103
+  ([`34c0599`](https://github.com/marcinpsk/nso-adapter/commit/34c0599e4612e993ae3d6725177fdc1a955804a3))
+
+- **deps**: Bump types-pyyaml from 6.0.12.20261103 to 6.0.12.20261113
+  ([`a4f43a0`](https://github.com/marcinpsk/nso-adapter/commit/a4f43a07d5c4edde22ca5b4b9de202a54c569bd8))
+
+- **deps**: Bump types-pyyaml from 6.0.12.20261113 to 6.0.12.20261122
+  ([`faefd4e`](https://github.com/marcinpsk/nso-adapter/commit/faefd4e3b85e80ffcd7ecb2a5d86d98f76e6b872))
+
+- **deps**: Bump types-pyyaml from 6.0.12.20261122 to 6.0.12.20261206
+  ([`39e2f32`](https://github.com/marcinpsk/nso-adapter/commit/39e2f32b9f1db4a25c7d821a227ff1ef0b6ead09))
+
+### Testing
+
+- **ci**: Detect pull_request_target under a quoted on key
+  ([`bb47b3e`](https://github.com/marcinpsk/nso-adapter/commit/bb47b3ea5c6ff785f7f87ce48edb1033fc463bf8))
+
+
 ## v1.21.0 (2026-11-12)
 
 ### Bug Fixes
