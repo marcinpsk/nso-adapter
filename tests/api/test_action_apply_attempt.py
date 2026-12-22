@@ -23,7 +23,7 @@ async def _put_vlans(client, device_id: int, vids: list[int], *, push_seq: int):
     return await client.put(
         f"/api/v1/devices/{device_id}/vlan-intent?store_only=true",
         json={"vlans": [{"vlan_id": vid, "name": f"vlan-{vid}"} for vid in vids]},
-        headers=AUTH | {"X-Push-Seq": str(push_seq)},
+        headers=AUTH | {"X-Push-Seq": str(push_seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -35,7 +35,7 @@ async def _put_svis(client, device_id: int, vlan_ids: list[int], *, push_seq: in
                 {"interface_name": f"Vlan{vlan_id}", "vlan_id": vlan_id, "type": "svi"} for vlan_id in vlan_ids
             ]
         },
-        headers=AUTH | {"X-Push-Seq": str(push_seq)},
+        headers=AUTH | {"X-Push-Seq": str(push_seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -149,7 +149,7 @@ async def test_deterministic_rejection_is_persisted_replayed_and_served_as_evide
     changed = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent?store_only=true",
         json={"vlans": [{"vlan_id": 10, "name": ""}]},
-        headers=AUTH | {"X-Push-Seq": "7302"},
+        headers=AUTH | {"X-Push-Seq": "7302", "X-Link-Control-Seq": "0"},
     )
     assert changed.status_code == 200, changed.text
     attempt_id = uuid.uuid4()
@@ -216,7 +216,7 @@ async def test_apply_preflight_returns_the_apply_unexecutable_refusal(adapter_cl
     changed = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent?store_only=true",
         json={"vlans": [{"vlan_id": 10, "name": ""}]},
-        headers=AUTH | {"X-Push-Seq": "7402"},
+        headers=AUTH | {"X-Push-Seq": "7402", "X-Link-Control-Seq": "0"},
     )
     assert changed.status_code == 200, changed.text
 

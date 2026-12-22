@@ -15,6 +15,7 @@ from sqlalchemy import select
 from sqlalchemy import update as sa_update
 from structlog.testing import capture_logs
 
+from nso_adapter.core.claim import ClaimRegistration
 from nso_adapter.core.jobs import (
     _run_apply,
     _run_connect,
@@ -310,8 +311,6 @@ async def test_a_refused_terminal_write_discards_the_runner_transaction(adapter_
     those writes anyway, without a terminal status.
     """
     from sqlalchemy import update
-
-    from nso_adapter.core.claim import ClaimRegistration
 
     device_id = await _seed_device("rtr-stale", 31)
     job_id = await _seed_job(device_id, JobStatus.running)
@@ -796,6 +795,7 @@ async def test_run_provision_marks_failed_even_when_session_poisoned(adapter_cli
     rollback before committing the failed status or the provision job hangs 'running'."""
     async with session() as db:
         j = Job(
+            provision_attempt_id=uuid.uuid4(),
             job_type=JobType.provision,
             device_id=None,
             status=JobStatus.running,
@@ -814,13 +814,17 @@ async def test_run_provision_marks_failed_even_when_session_poisoned(adapter_cli
         await db.refresh(j)
         job_id = j.id
 
+    poisoned = []
+
     async def poison_provision(db, **params):
+        poisoned.append(job_id)
         db.add(Job(id=job_id, job_type=JobType.provision, status=JobStatus.queued, coalescible=False))
         await db.flush()  # duplicate PK → session poisoned
 
     with patch("nso_adapter.core.onboarding.provision_nso_device", poison_provision):
-        await _run_provision(job_id, None)
+        await _run_provision(job_id, None, ClaimRegistration())
 
+    assert poisoned == [job_id], "the runner never reached the provision, so the test proves nothing"
     async with session() as db:
         assert (await db.get(Job, job_id)).status == JobStatus.failed
 
@@ -872,7 +876,7 @@ async def test_run_provision_notifies_plugin_on_success(adapter_client):
         patch("nso_adapter.core.onboarding.provision_nso_device", ok_provision),
         patch("nso_adapter.core.importer.get_netbox_client", lambda: fake),
     ):
-        await _run_provision(job_id, None)
+        await _run_provision(job_id, None, ClaimRegistration())
 
     async with session() as db:
         assert (await db.get(Job, job_id)).status == JobStatus.succeeded
@@ -900,7 +904,7 @@ async def test_run_provision_notifies_plugin_on_failure(adapter_client):
         patch("nso_adapter.core.onboarding.provision_nso_device", boom_provision),
         patch("nso_adapter.core.importer.get_netbox_client", lambda: fake),
     ):
-        await _run_provision(job_id, None)
+        await _run_provision(job_id, None, ClaimRegistration())
 
     async with session() as db:
         job = await db.get(Job, job_id)
@@ -914,25 +918,28 @@ async def test_run_provision_notifies_plugin_on_failure(adapter_client):
     assert evidence["result"] is None and evidence["error"] == job.error
 
 
-async def test_run_provision_without_an_attempt_posts_no_callback(adapter_client):
-    """A provision admitted before attempts existed has nothing the plugin can correlate."""
+async def test_run_provision_without_an_attempt_fails_and_posts_no_callback(adapter_client):
+    """A provision job with no attempt id cannot fence its mapping, and the plugin cannot correlate it."""
     job_id = await _queue_provision_job("prov-notify-legacy")
     async with session() as db:
         await db.execute(sa_update(Job).where(Job.id == job_id).values(provision_attempt_id=None))
         await db.commit()
     fake = _FakeNb()
+    provisioned = []
 
     async def ok_provision(db, **params):
+        provisioned.append(params)
         return {"ok": True, "steps": [], "device_id": None}
 
     with (
         patch("nso_adapter.core.onboarding.provision_nso_device", ok_provision),
         patch("nso_adapter.core.importer.get_netbox_client", lambda: fake),
     ):
-        await _run_provision(job_id, None)
+        await _run_provision(job_id, None, ClaimRegistration())
 
     async with session() as db:
-        assert (await db.get(Job, job_id)).status == JobStatus.succeeded
+        assert (await db.get(Job, job_id)).status == JobStatus.failed
+    assert provisioned == []
     assert fake.calls == []
 
 
@@ -961,7 +968,7 @@ async def test_run_provision_failure_logs_only_the_classification(adapter_client
         patch("nso_adapter.core.importer.get_netbox_client", lambda: _EchoingNb("provision-secret")),
         capture_logs() as records,
     ):
-        await _run_provision(job_id, None)
+        await _run_provision(job_id, None, ClaimRegistration())
 
     async with session() as db:
         assert (await db.get(Job, job_id)).status == JobStatus.failed
@@ -983,7 +990,7 @@ async def test_run_provision_device_busy_logs_only_the_classification(adapter_cl
         patch("nso_adapter.core.importer.get_netbox_client", lambda: None),
         capture_logs() as records,
     ):
-        await _run_provision(job_id, None)
+        await _run_provision(job_id, None, ClaimRegistration())
 
     async with session() as db:
         job = await db.get(Job, job_id)

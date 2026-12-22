@@ -14,6 +14,7 @@ import httpx
 import pytest
 from sqlalchemy import select
 
+from nso_adapter.core.claim import ClaimRegistration
 from nso_adapter.nso.client import NsoClient
 from nso_adapter.store.models import Device, Job, JobStatus, JobType
 from tests._secret_discipline import assert_text_free_of
@@ -129,14 +130,14 @@ async def test_worker_runs_provision_job_creates_device(adapter_client_with_nso)
     """
     from nso_adapter.core.jobs import _JOB_RUNNERS
 
-    body = {**_PROVISION_BODY, "device_name": "drained-rtr", "netbox_device_id": 555}
+    body = {**_PROVISION_BODY, "device_name": "drained-rtr", "netbox_device_id": 555, "link_seq": 1}
     resp = await adapter_client_with_nso.post("/api/v1/devices/provision", json=body, headers=AUTH)
     job_id = int(resp.json()["job_id"])
 
     client = _ok_nso_client()
     with patch("nso_adapter.core.importer.get_nso_client", return_value=client):
         await start_job(job_id)  # the worker head's transition, which this test stands in for
-        await _JOB_RUNNERS[JobType.provision](job_id, None)
+        await _JOB_RUNNERS[JobType.provision](job_id, None, ClaimRegistration())
 
     async with session() as db:
         job = await db.get(Job, job_id)
@@ -171,7 +172,7 @@ async def test_worker_provision_job_records_blocking_step_failure(adapter_client
     client.create_device.side_effect = RuntimeError("unreachable")
     with patch("nso_adapter.core.importer.get_nso_client", return_value=client):
         await start_job(job_id)  # the worker head's transition, which this test stands in for
-        await _JOB_RUNNERS[JobType.provision](job_id, None)
+        await _JOB_RUNNERS[JobType.provision](job_id, None, ClaimRegistration())
 
     async with session() as db:
         job = await db.get(Job, job_id)
@@ -213,7 +214,7 @@ async def _drain_provision(client_http, device_name: str, transport: httpx.MockT
     nso._client = lambda timeout=None: httpx.AsyncClient(transport=transport, base_url="http://nso-dev:8080")
     with patch("nso_adapter.core.onboarding.asyncio.sleep", new=AsyncMock()):
         await start_job(job_id)
-        await _JOB_RUNNERS[JobType.provision](job_id, None)
+        await _JOB_RUNNERS[JobType.provision](job_id, None, ClaimRegistration())
     async with session() as db:
         return await db.get(Job, job_id)
 
@@ -253,6 +254,21 @@ async def test_provision_rejects_non_ip_hosts_before_admission(adapter_client_wi
         "/api/v1/devices/provision", json={**_PROVISION_BODY, field: value}, headers=AUTH
     )
     assert response.status_code == 422, response.text
+    assert await _active_provision_jobs() == []
+
+
+@pytest.mark.parametrize(
+    "mapping",
+    [{"netbox_device_id": 555}, {"link_seq": 1}, {"netbox_device_id": 555, "link_seq": 0}],
+    ids=["netbox_device_id_without_link_seq", "link_seq_without_netbox_device_id", "link_seq_below_range"],
+)
+async def test_provision_refuses_an_unfenced_mapping_before_admission(adapter_client_with_nso, mapping):
+    """A mapping is ordered by its link sequence, so the two fields come together or not at all."""
+    response = await adapter_client_with_nso.post(
+        "/api/v1/devices/provision", json={**_PROVISION_BODY, **mapping}, headers=AUTH
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "validation_error"
     assert await _active_provision_jobs() == []
 
 
@@ -304,7 +320,7 @@ async def test_provision_canonical_ip_hosts_run_from_stored_context(adapter_clie
         transport=httpx.MockTransport(handle), base_url="https://nso.example.test"
     )
     await start_job(job_id)
-    await _JOB_RUNNERS[JobType.provision](job_id, None)
+    await _JOB_RUNNERS[JobType.provision](job_id, None, ClaimRegistration())
     async with session() as db:
         job = await db.get(Job, job_id)
         assert job.status == JobStatus.succeeded

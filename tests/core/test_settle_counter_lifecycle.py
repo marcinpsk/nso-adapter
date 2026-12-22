@@ -89,7 +89,7 @@ async def test_terminalization_never_locks_the_devices_table(adapter_client, mon
     """
     from nso_adapter.core import claim as claim_mod
     from nso_adapter.core.claim import BookkeepingOutcomeUnknown
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
 
     device_id = await seed_device(nso_device_name="lc-inversion", netbox_device_id=8601)
     job_id = await _stranded_running_job(device_id, JobType.sync)
@@ -113,7 +113,7 @@ async def test_terminalization_never_locks_the_devices_table(adapter_client, mon
 
     async def _offboard():
         async with session() as db:
-            await offboard_device(db, await db.get(Device, device_id))
+            await teardown_device(db, await db.get(Device, device_id))
 
     writer = asyncio.create_task(_terminal_write())
     await asyncio.wait_for(at_allocation.wait(), timeout=10)  # the job row is held
@@ -142,6 +142,7 @@ async def _created_by_onboard_claimed() -> int:
     """The claimed provision path: the Device and its claim in ONE transaction."""
     from unittest.mock import patch
 
+    from nso_adapter.core.claim import ClaimRegistration
     from nso_adapter.core.onboarding import provision_nso_device
     from tests.core.test_provision import _mock_client
 
@@ -155,18 +156,12 @@ async def _created_by_onboard_claimed() -> int:
                 ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114",
                 authgroup="network",
                 netbox_device_id=8611,
+                link_seq=1,
+                provision_attempt_id=uuid.uuid4(),
+                reg=ClaimRegistration(),
             )
     assert result["device_id"] is not None
     return result["device_id"]
-
-
-async def _created_by_onboard_mapped() -> int:
-    """The unclaimed mapping path."""
-    from nso_adapter.core.onboarding import onboard_device
-
-    async with session() as db:
-        device = await onboard_device(db, "nso-dev", "lc-mapped", 8612)
-    return device.id
 
 
 async def _created_by_discover(fake_nso_client) -> int:
@@ -181,7 +176,7 @@ async def _created_by_discover(fake_nso_client) -> int:
             return await db.scalar(sa.select(Device.id).where(Device.nso_device_name == "core-rtr-01"))
 
 
-@pytest.mark.parametrize("path", ["onboard_claimed", "onboard_mapped", "discover"])
+@pytest.mark.parametrize("path", ["onboard_claimed", "discover"])
 async def test_every_device_insert_path_creates_a_counter(adapter_client_with_nso, fake_nso_client, path):
     """S2.9 — every device insert site leaves a counter at ``last_seq = 0``.
 
@@ -190,8 +185,6 @@ async def test_every_device_insert_path_creates_a_counter(adapter_client_with_ns
     """
     if path == "onboard_claimed":
         device_id = await _created_by_onboard_claimed()
-    elif path == "onboard_mapped":
-        device_id = await _created_by_onboard_mapped()
     else:
         device_id = await _created_by_discover(fake_nso_client)
 
@@ -456,7 +449,7 @@ async def test_the_sweep_survives_an_offboard_of_a_counter_missing_device(adapte
 
     async def _offboard():
         async with session() as db:
-            await onboarding_mod.offboard_device(db, await db.get(Device, doomed))
+            await onboarding_mod.teardown_device(db, await db.get(Device, doomed))
 
     teardown = asyncio.create_task(_offboard())
     await asyncio.wait_for(at_teardown.wait(), timeout=10)

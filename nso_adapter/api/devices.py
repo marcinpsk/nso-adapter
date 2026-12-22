@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Marcin Zieba <marcinpsk@gmail.com>
-"""Devices API — list, onboard, get, re-key, offboard."""
+"""Devices API — list, provision, get, offboard."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from uuid import UUID
 import anyio.to_thread
 import structlog
 from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel, Field, IPvAnyAddress, field_validator
+from pydantic import BaseModel, Field, IPvAnyAddress, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -33,8 +33,10 @@ from nso_adapter.api.execution import (
     evidence_envelope,
     evidence_projection,
 )
+from nso_adapter.api.link_wire import LinkKeyWire, key_to_wire
 from nso_adapter.api.pagination import DEFAULT_PAGE, LIMIT_MAX, LIMIT_MIN, validate_page_limit
 from nso_adapter.api.timestamps import iso_z
+from nso_adapter.core.link_fence import MAX_LINK_SEQ, MIN_LINK_SEQ
 from nso_adapter.domain.diagnostics import DEVICE_REF_PATTERN, device_ref
 from nso_adapter.nso.execution_contract import GENERATION_FIELDS, validate_generation, validate_generation_listing
 from nso_adapter.store.apply_attempt_store import apply_response_body
@@ -142,11 +144,11 @@ async def _load_failover(device_id: int, db: AsyncSession) -> DeviceFailover | N
 
 # ── Response models ───────────────────────────────────────────────────────────
 # One DeviceOut carries the always-present base keys plus the additive keys the
-# individual endpoints layer on (sync_state_summary / scope / last_job_id / failover).
+# individual endpoints layer on (sync_state_summary + link_key / scope / last_job_id / failover).
 # Those additive fields default to unset, and every device endpoint sets
 # response_model_exclude_unset=True, so an endpoint that never added a key emits no key
-# (list has only sync_state_summary; get has scope+last_job_id+failover; by-nso has
-# scope+last_job_id but no failover; onboard/rekey have none). The golden tests are the
+# (list has only sync_state_summary and link_key; get has scope+last_job_id+failover; by-nso has
+# scope+last_job_id but no failover). The golden tests are the
 # byte-level arbiter (tests/api/test_golden_devices.py).
 
 
@@ -184,6 +186,8 @@ class DeviceOut(BaseModel):
     degraded_surfaces: list | None
     # additive — unset unless the endpoint layers it on (exclude_unset keeps it absent)
     sync_state_summary: dict[str, int] | None = None
+    # list only: the operation that holds the device's NetBox id (#1930); the orphan pass reads it
+    link_key: LinkKeyWire | None = None
     scope: DeviceScopeRef | None = None
     last_job_id: int | None = None
     failover: DeviceFailoverOut | None = None
@@ -576,59 +580,28 @@ def _device_generation_out(row) -> dict:
     responses={**RESP_401},
 )
 async def list_devices(db: AsyncSession = Depends(get_db)):
+    from nso_adapter.core.link_fence import current_key
+    from nso_adapter.store.models import NetboxLink
+
     result = await db.execute(select(Device))
     devices = result.scalars().all()
     summaries = await _state_summaries([d.id for d in devices], db)
+    owners = [d.netbox_device_id for d in devices if d.netbox_device_id is not None]
+    links = {
+        link.netbox_device_id: link
+        for link in (await db.scalars(select(NetboxLink).where(NetboxLink.netbox_device_id.in_(owners)))).all()
+    }
     out = []
     for d in devices:
         row = _device_out(d)
         row["sync_state_summary"] = summaries[d.id]
+        owner = d.netbox_device_id
+        row["link_key"] = key_to_wire(current_key(links.get(owner))) if owner is not None else None
         out.append(row)
     return out
 
 
-class DeviceCreate(BaseModel):
-    nso_instance: str
-    nso_device_name: str
-    netbox_device_id: int
-
-
 _UNKNOWN_NSO_INSTANCE_MESSAGE = "The requested NSO instance is not configured"
-_NETBOX_DEVICE_CLAIMED_MESSAGE = "The requested NetBox device is already onboarded"
-_DEVICE_IDENTITY_CLAIMED_MESSAGE = "The requested device identity is already claimed"
-
-
-@router.post(
-    "",
-    status_code=201,
-    dependencies=[Depends(verify_token)],
-    response_model=DeviceOut,
-    response_model_exclude_unset=True,
-    responses={**RESP_401, **RESP_409, **RESP_422_VALIDATION},
-)
-async def onboard_device(body: DeviceCreate, db: AsyncSession = Depends(get_db)):
-    from nso_adapter.core.onboarding import DeviceIdentityRefused
-    from nso_adapter.core.onboarding import onboard_device as _onboard
-
-    refused = None
-    try:
-        device = await _onboard(db, body.nso_instance, body.nso_device_name, body.netbox_device_id)
-    except DeviceIdentityRefused as exc:
-        # Authored text: the link that refuses the request is server-side state, and it is logged.
-        refused = api_error(409, "conflict", str(exc), {"reason": exc.reason})
-    except LookupError:
-        # Built in the handler, raised after it: a raise inside attaches the caught exception.
-        refused = api_error(
-            409,
-            "conflict",
-            _NETBOX_DEVICE_CLAIMED_MESSAGE,
-            {"reason": "netbox_device_claimed"},
-        )
-    except ValueError:
-        refused = api_error(422, "validation_error", _UNKNOWN_NSO_INSTANCE_MESSAGE)
-    if refused is not None:
-        raise refused
-    return _device_out(device)
 
 
 class DeviceProvision(BaseModel):
@@ -645,6 +618,22 @@ class DeviceProvision(BaseModel):
     admin_state: str = "unlocked"
     sync: bool = True
     oob_ip: IPvAnyAddress | None = None
+    link_seq: int | None = Field(
+        default=None,
+        ge=MIN_LINK_SEQ,
+        le=MAX_LINK_SEQ,
+        description=(
+            "The plugin's link sequence for this attempt, allocated when the attempt is created and "
+            "resent on every retry. Required with netbox_device_id and refused without it: it orders "
+            "the adapter mapping against the link operations of the NetBox device."
+        ),
+    )
+
+    @model_validator(mode="after")
+    def _mapping_is_fenced(self) -> DeviceProvision:
+        if (self.netbox_device_id is None) != (self.link_seq is None):
+            raise ValueError("netbox_device_id and link_seq are given together or not at all")
+        return self
 
 
 @router.post(
@@ -683,6 +672,7 @@ async def provision_device(body: DeviceProvision, db: AsyncSession = Depends(get
         admin_state=body.admin_state,
         do_sync=body.sync,
         oob_ip=body.oob_ip,
+        link_seq=body.link_seq,
     )
     refused = None
     try:
@@ -918,47 +908,6 @@ async def deployment_evidence(
     return await anyio.to_thread.run_sync(build)
 
 
-class DevicePatch(BaseModel):
-    nso_instance: str | None = None
-    nso_device_name: str | None = None
-
-
-@router.patch(
-    "/{device_id}",
-    dependencies=[Depends(verify_token)],
-    response_model=DeviceOut,
-    response_model_exclude_unset=True,
-    responses={**RESP_401, **RESP_404_DEVICE, **RESP_409, **RESP_422_VALIDATION},
-)
-async def rekey_device(device_id: int, body: DevicePatch, db: AsyncSession = Depends(get_db)):
-    from nso_adapter.core.onboarding import DeviceIdentityRefused
-    from nso_adapter.core.onboarding import rekey_device as _rekey
-
-    device = await db.get(Device, device_id)
-    if not device:
-        raise api_error(404, "not_found", "Device not found")
-    if body.nso_instance is None and body.nso_device_name is None:
-        return _device_out(device)
-    refused = None
-    try:
-        device = await _rekey(db, device, body.nso_instance, body.nso_device_name)
-    except DeviceIdentityRefused as exc:
-        # A patch may name only the instance, so the refused identity is half the stored row.
-        refused = api_error(409, "conflict", str(exc), {"reason": exc.reason})
-    except LookupError:
-        refused = api_error(
-            409,
-            "conflict",
-            _DEVICE_IDENTITY_CLAIMED_MESSAGE,
-            {"reason": "identity_claimed"},
-        )
-    except ValueError:
-        refused = api_error(422, "validation_error", _UNKNOWN_NSO_INSTANCE_MESSAGE)
-    if refused is not None:
-        raise refused
-    return _device_out(device)
-
-
 @router.delete(
     "/{device_id}",
     status_code=204,
@@ -966,15 +915,19 @@ async def rekey_device(device_id: int, body: DevicePatch, db: AsyncSession = Dep
     responses={**RESP_401, **RESP_404_DEVICE, **RESP_409, **RESP_422_VALIDATION},
 )
 async def offboard_device(device_id: int, db: AsyncSession = Depends(get_db)):
+    """Offboard one adapter device by its id: the provision cleanup path (#1937).
+
+    The plugin's management-row delete uses ``DELETE /api/v1/netbox-devices/{id}/link``.
+    """
     from nso_adapter.core.claim import ClaimUnavailableError
-    from nso_adapter.core.onboarding import offboard_device as _offboard
+    from nso_adapter.core.onboarding import teardown_device
 
     device = await db.get(Device, device_id)
     if not device:
         raise api_error(404, "not_found", "Device not found")
     busy = None
     try:
-        await _offboard(db, device)
+        await teardown_device(db, device)
     except ClaimUnavailableError:
         # Something is working on this device. Tearing it down from under a runner is the
         # one thing the claim exists to prevent; the operator retries.

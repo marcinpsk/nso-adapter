@@ -389,7 +389,7 @@ async def refused_immediate_promotion(api, monkeypatch):
     response = await api.put(
         f"/api/v1/devices/{device.id}/ip-intent?delete_origin=true",
         json={"addresses": addresses[:2]},
-        headers=AUTH | {"X-Push-Seq": "43"},
+        headers=AUTH | {"X-Push-Seq": "43", "X-Link-Control-Seq": "0"},
     )
     assert response.status_code == 200, response.text
     job_id = await run_next(device.id)

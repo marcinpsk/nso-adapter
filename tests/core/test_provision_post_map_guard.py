@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 from ipaddress import ip_address
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -67,6 +68,7 @@ async def _seed_provision_job() -> int:
 
     async with session() as db:
         job = Job(
+            provision_attempt_id=uuid4(),
             job_type=JobType.provision,
             device_id=None,
             status=JobStatus.running,
@@ -116,6 +118,8 @@ async def _provision(db, *, name, netbox_device_id, reg, job_id, refresh, client
             ned_id=_NED,
             authgroup="network",
             netbox_device_id=netbox_device_id,
+            link_seq=None if netbox_device_id is None else 1,
+            provision_attempt_id=uuid4(),
             reg=reg,
             job_id=job_id,
         )
@@ -133,7 +137,7 @@ async def test_post_map_refresh_runs_under_the_claim(adapter_client_with_nso, mo
     """
     from structlog.testing import capture_logs
 
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.models import Device, MappingStatus
     from tests._secret_discipline import assert_keys_absent, assert_records_free_of
 
@@ -165,7 +169,7 @@ async def test_post_map_refresh_runs_under_the_claim(adapter_client_with_nso, mo
                 # And a teardown waits its budget out rather than dismantling a live onboarding.
                 with pytest.raises(ClaimUnavailableError):
                     async with session() as other:
-                        await offboard_device(other, await other.get(Device, device_id))
+                        await teardown_device(other, await other.get(Device, device_id))
             finally:
                 refresh.release.set()
             result = await asyncio.wait_for(task, timeout=20)
@@ -320,6 +324,7 @@ async def test_claim_timeout_fails_provision_retryably(adapter_client_with_nso, 
 
     async with session() as db:
         job = Job(
+            provision_attempt_id=uuid4(),
             job_type=JobType.provision,
             device_id=None,
             status=JobStatus.running,
@@ -332,6 +337,7 @@ async def test_claim_timeout_fails_provision_retryably(adapter_client_with_nso, 
                 "ned_id": _NED,
                 "authgroup": "network",
                 "netbox_device_id": 7190,
+                "link_seq": 1,
             },
         )
         db.add(job)
@@ -380,6 +386,7 @@ async def test_a_refused_terminal_write_discards_the_provision_transaction(adapt
 
     async with session() as db:
         job = Job(
+            provision_attempt_id=uuid4(),
             job_type=JobType.provision,
             device_id=None,
             status=JobStatus.running,
@@ -392,6 +399,7 @@ async def test_a_refused_terminal_write_discards_the_provision_transaction(adapt
                 "ned_id": _NED,
                 "authgroup": "network",
                 "netbox_device_id": 7191,
+                "link_seq": 1,
             },
         )
         db.add(job)
@@ -422,7 +430,7 @@ async def test_a_refused_terminal_write_discards_the_provision_transaction(adapt
 
 async def test_a_teardown_before_the_mapping_yields_a_fresh_onboarding(adapter_client_with_nso):
     """M6.9s(i) — no Device left, so the mapping is a genuinely fresh one, not an error."""
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.models import Device
 
     original_id = await seed_device(nso_device_name="pg-torn", netbox_device_id=7200, attributes=[])
@@ -431,7 +439,7 @@ async def test_a_teardown_before_the_mapping_yields_a_fresh_onboarding(adapter_c
 
     async def _teardown_then_sync(_name):
         async with session() as other:
-            await offboard_device(other, await other.get(Device, original_id))
+            await teardown_device(other, await other.get(Device, original_id))
         return True
 
     client.sync_from.side_effect = _teardown_then_sync
@@ -453,7 +461,7 @@ async def test_a_teardown_before_the_mapping_yields_a_fresh_onboarding(adapter_c
 
 async def test_a_device_that_vanishes_before_the_claim_is_retried_as_fresh(adapter_client_with_nso, monkeypatch):
     """The bounded retry on the OQ6 budget: discovery saw a device the acquisition cannot."""
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.models import Device
 
     monkeypatch.setattr(get_config(), "intent_claim_wait_seconds", 5.0)
@@ -467,7 +475,7 @@ async def test_a_device_that_vanishes_before_the_claim_is_retried_as_fresh(adapt
         fired["n"] += 1
         if fired["n"] == 1:
             async with session() as other:
-                await offboard_device(other, await other.get(Device, device_id))
+                await teardown_device(other, await other.get(Device, device_id))
         return await original(device_id, purpose, **kwargs)
 
     monkeypatch.setattr(onboarding_mod, "acquire_claim_resolving", _tear_down_then_acquire)
@@ -734,6 +742,7 @@ async def test_the_terminal_write_is_guarded_once_the_run_is_claimed(adapter_cli
 
     async with session() as db:
         job = Job(
+            provision_attempt_id=uuid4(),
             job_type=JobType.provision,
             device_id=None,
             status=JobStatus.queued,
@@ -745,6 +754,7 @@ async def test_the_terminal_write_is_guarded_once_the_run_is_claimed(adapter_cli
                 "ned_id": _NED,
                 "authgroup": "network",
                 "netbox_device_id": 7260,
+                "link_seq": 1,
             },
         )
         db.add(job)
@@ -779,13 +789,13 @@ async def test_a_lost_insert_acquires_on_the_winner(adapter_client_with_nso, mon
     original = onboarding_mod._insert_device_with_claim
     fired = {"n": 0}
 
-    async def _let_a_rival_win_first(db, nso_instance, nso_device_name, netbox_device_id, reg, job_id):
+    async def _let_a_rival_win_first(db, nso_instance, nso_device_name, netbox_device_id, fence, reg, job_id):
         fired["n"] += 1
         if fired["n"] == 1:
             async with session() as other:
                 other.add(Device(nso_instance=nso_instance, nso_device_name=nso_device_name, netbox_device_id=None))
                 await other.commit()
-        return await original(db, nso_instance, nso_device_name, netbox_device_id, reg, job_id)
+        return await original(db, nso_instance, nso_device_name, netbox_device_id, fence, reg, job_id)
 
     monkeypatch.setattr(onboarding_mod, "_insert_device_with_claim", _let_a_rival_win_first)
 
@@ -806,19 +816,14 @@ async def test_a_lost_insert_acquires_on_the_winner(adapter_client_with_nso, mon
     assert reg.registered and reg.device_id == winner.id
 
 
-# ── the plugin's mapping path is untouched (M6.9l a) ─────────────────────────
+# ── a provision with no mapping stays claimless ──────────────────────────────
 
 
-async def test_the_mapping_endpoint_takes_no_claim(adapter_client_with_nso):
-    """Path A: provision without a netbox id, then the plugin's mapping POST.
-
-    A preservation pin — the mapping creates the Device, enqueues nothing, runs no inline
-    refresh (there is none on that path) and takes no claim.
-    """
+async def test_a_provision_without_a_mapping_stays_claimless(adapter_client_with_nso):
+    """A provision without a netbox id creates no Device, runs no inline refresh and takes no claim."""
     from structlog.testing import capture_logs
 
     from nso_adapter.domain.diagnostics import device_ref
-    from nso_adapter.store.models import DeviceClaim, Job
     from tests._secret_discipline import assert_keys_absent, assert_records_free_of
 
     reg = ClaimRegistration()
@@ -839,12 +844,3 @@ async def test_the_mapping_endpoint_takes_no_claim(adapter_client_with_nso):
     assert provisioned["device_ref"] == device_ref(_INSTANCE, "pg-patha")
     assert_keys_absent(provisioned, ["device_id", "nso_device"])
     assert_records_free_of([provisioned], ["pg-patha"])
-
-    async with session() as db:
-        device = await onboarding_mod.onboard_device(db, _INSTANCE, "pg-patha", 7230)
-        device_id = device.id
-
-    async with session() as db:
-        assert await db.get(DeviceClaim, device_id) is None
-        jobs = (await db.execute(sa.select(Job).where(Job.device_id == device_id))).scalars().all()
-        assert jobs == []

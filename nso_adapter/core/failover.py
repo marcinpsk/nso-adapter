@@ -738,6 +738,17 @@ async def _get_or_create_failover(db: AsyncSession, device_id: int) -> DeviceFai
     return row
 
 
+async def active_oob_conflict(db: AsyncSession, device_id: int) -> bool:
+    """Return whether the last address report conflicts with the OOB address the device dials.
+
+    :func:`upsert_failover_ips` sets or clears the flag on every report, so read it after one.
+    """
+    reason = await db.scalar(
+        select(DeviceFailover.failback_blocked_reason).where(DeviceFailover.device_id == device_id)
+    )
+    return reason == _BLOCKED_ACTIVE_OOB_CONFLICT
+
+
 async def upsert_failover_ips(
     db: AsyncSession,
     device: Device,

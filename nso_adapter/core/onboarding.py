@@ -12,6 +12,7 @@ import asyncio
 import time
 import uuid
 from contextlib import suppress
+from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv6Address
 from typing import Any
 
@@ -32,6 +33,15 @@ from nso_adapter.core.claim import (
     resolve_claim_by_token,
 )
 from nso_adapter.core.families import ALL_FAMILY_KEYS
+from nso_adapter.core.link_fence import (
+    LinkKey,
+    LinkOp,
+    Verdict,
+    advance,
+    judge,
+    lock_netbox_link,
+    set_key,
+)
 from nso_adapter.domain.asn import AsnRuleViolation
 from nso_adapter.domain.diagnostics import device_fields
 from nso_adapter.nso.client import failure_detail
@@ -44,8 +54,10 @@ from nso_adapter.store.models import (
     DbInterface,
     Device,
     DeviceClaim,
+    LinkOperation,
     ManagedScope,
     MappingStatus,
+    NetboxLink,
     RefreshOutcomePointer,
 )
 
@@ -64,6 +76,34 @@ class DeviceIdentityRefused(LookupError):
     def __init__(self, message: str, *, reason: str) -> None:
         super().__init__(message)
         self.reason = reason
+
+
+@dataclass(frozen=True)
+class ProvisionFence:
+    """What orders one provision attempt's mapping against the link (#1930).
+
+    The plugin allocates *link_seq* when it creates the attempt and resends it on every retry.
+    The mapping consults ``netbox_link`` only, as operation ``("provision", attempt id)``,
+    and on admission sets the device's key to that attempt.
+    """
+
+    link_seq: int
+    provision_attempt_id: uuid.UUID
+
+    @property
+    def op(self) -> LinkOp:
+        return LinkOp(LinkOperation.provision, str(self.provision_attempt_id))
+
+    @property
+    def key(self) -> LinkKey:
+        return LinkKey(provision_attempt_id=self.provision_attempt_id)
+
+
+class ProvisionLinkStale(Exception):
+    """A newer link operation for the NetBox device was admitted, so this mapping is refused."""
+
+
+_PROVISION_LINK_STALE = "A newer link operation for the NetBox device was admitted"
 
 
 #: The authored answers. Each states the refusal and interpolates nothing.
@@ -187,194 +227,40 @@ async def _commit_adoption_or_conflict(db: AsyncSession, netbox_device_id: int) 
     return None
 
 
-async def _commit_lost_insert_adoption(
-    db: AsyncSession,
-    winner: Device,
-    netbox_device_id: int,
-) -> Device | LookupError:
-    """Commit a lost-insert adoption or report a late NetBox ownership conflict."""
-    conflict = await _commit_adoption_or_conflict(db, netbox_device_id)
-    if conflict is not None:
-        return conflict
-
-    await db.refresh(winner)
-    logger.info(
-        "device.onboard_race_resolved",
-        device_id=winner.id,
-        adopted=True,
-    )
-    return winner
-
-
-async def _resolve_lost_insert(
-    db: AsyncSession,
-    nso_instance: str,
-    nso_device_name: str,
-    netbox_device_id: int,
-) -> Device | LookupError:
-    """Resolve the database winner without raising inside the failed insert handler."""
-    winner = (
-        await db.execute(
-            select(Device)
-            .where(
-                Device.nso_instance == nso_instance,
-                Device.nso_device_name == nso_device_name,
-            )
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if winner is None:
-        return LookupError(f"NetBox device {netbox_device_id} is already onboarded")
-    if winner.netbox_device_id is None:
-        dup_nb = await db.scalar(
-            select(Device.id).where(
-                Device.netbox_device_id == netbox_device_id,
-                Device.id != winner.id,
-            )
-        )
-        if dup_nb is not None:
-            return LookupError(f"NetBox device {netbox_device_id} is already onboarded")
-        winner.netbox_device_id = netbox_device_id
-        winner.mapping_status = MappingStatus.mapped
-        return await _commit_lost_insert_adoption(db, winner, netbox_device_id)
-    if winner.netbox_device_id != netbox_device_id:
-        logger.warning(
-            "device.onboard_refused",
-            reason="onboarded_elsewhere",
-            device_id=winner.id,
-            linked_netbox_device_id=winner.netbox_device_id,
-            requested_netbox_device_id=netbox_device_id,
-        )
-        return DeviceIdentityRefused(_ONBOARDED_ELSEWHERE, reason="onboarded_elsewhere")
-    logger.info("device.onboard_race_resolved", device_id=winner.id)
-    return winner
-
-
 async def onboard_device(
     db: AsyncSession,
     nso_instance: str,
     nso_device_name: str,
     netbox_device_id: int,
     *,
-    reg: ClaimRegistration | None = None,
+    fence: ProvisionFence,
+    reg: ClaimRegistration,
     job_id: int | None = None,
 ) -> Device:
-    """Onboard a device: link the NSO node (nso_instance + nso_device_name) to *netbox_device_id*.
+    """Map a provisioned NSO node (nso_instance + nso_device_name) to *netbox_device_id*.
 
     Creates a new mapped Device row, or ADOPTS an existing unlinked one for the same NSO node
     (a leftover provisioned into NSO without a NetBox link) by filling in netbox_device_id.
     Idempotent when the node is already linked to the same NetBox device.
 
-    *reg* switches on provision mode: the device claim is acquired here, registered into the
-    caller's live :class:`ClaimRegistration`, and left HELD so provision's post-map phase
-    runs guarded. Without it — the plugin's mapping POST — nothing about this function
-    changes. See :func:`_onboard_under_claim`.
+    The device claim is acquired here, registered into the caller's live
+    :class:`ClaimRegistration`, and left HELD so provision's post-map phase runs guarded.
+    See :func:`_onboard_under_claim`.
 
     Raises:
         ValueError: if the NSO instance is unknown.
         DeviceIdentityRefused: if the NSO node is already linked to a different NetBox device.
         LookupError: if netbox_device_id is already onboarded elsewhere.
-        ClaimUnavailableError: provision mode only — the device stayed claimed for the whole
-            wait budget, so the mapping is refused rather than performed unserialized.
+        ClaimUnavailableError: the device stayed claimed for the whole wait budget, so the
+            mapping is refused rather than performed unserialized.
+        ProvisionLinkStale: *fence* is at or below a newer link operation for the NetBox device.
 
     """
     cfg = get_config()
     known_instances = {inst.name for inst in cfg.nso_instances}
     if nso_instance not in known_instances:
         raise ValueError("NSO instance not found in config")
-
-    if reg is not None:
-        return await _onboard_under_claim(db, nso_instance, nso_device_name, netbox_device_id, reg, job_id)
-
-    # Is this exact NSO node (instance + name) already tracked by the adapter?
-    # FOR UPDATE: adoption of an unlinked row is a read-then-update, so without the row lock two
-    # callers can both read netbox_device_id NULL, both find their (different) target ids free,
-    # and both claim the same row — the last commit silently repointing ownership. The unique
-    # constraints cannot catch that: only one row exists and it is an UPDATE, not an insert.
-    existing = (
-        await db.execute(
-            select(Device)
-            .where(
-                Device.nso_instance == nso_instance,
-                Device.nso_device_name == nso_device_name,
-            )
-            .with_for_update()
-        )
-    ).scalar_one_or_none()
-    if existing is not None:
-        # Already linked to THIS NetBox device → idempotent no-op (e.g. a re-fired manage signal).
-        if existing.netbox_device_id == netbox_device_id:
-            return existing
-        # Linked to a DIFFERENT NetBox device → genuine conflict; never silently repoint it.
-        if existing.netbox_device_id is not None:
-            logger.warning(
-                "device.onboard_refused",
-                reason="onboarded_elsewhere",
-                device_id=existing.id,
-                linked_netbox_device_id=existing.netbox_device_id,
-                requested_netbox_device_id=netbox_device_id,
-            )
-            raise DeviceIdentityRefused(_ONBOARDED_ELSEWHERE, reason="onboarded_elsewhere")
-        # Unlinked leftover — provisioned INTO NSO without a NetBox link (netbox_device_id NULL).
-        # ADOPT it: fill the mapping in on the same row. Rejecting here left the plugin's onboard
-        # POST failing with 409, which it swallowed, so the device never onboarded. The target
-        # netbox_device_id must still be free (not held by some OTHER device row).
-        dup_nb = (
-            await db.execute(
-                select(Device).where(Device.netbox_device_id == netbox_device_id, Device.id != existing.id)
-            )
-        ).scalar_one_or_none()
-        if dup_nb is not None:
-            raise LookupError(f"NetBox device {netbox_device_id} is already onboarded")
-        existing.netbox_device_id = netbox_device_id
-        existing.mapping_status = MappingStatus.mapped
-        conflict = await _commit_adoption_or_conflict(db, netbox_device_id)
-        if conflict is not None:
-            raise conflict
-        await db.refresh(existing)
-        logger.info(
-            "device.adopted",
-            **device_fields(device_id=existing.id),
-            netbox_device_id=netbox_device_id,
-        )
-        return existing
-
-    # New NSO node → the target netbox_device_id must not already be onboarded elsewhere.
-    dup_nb_result = await db.execute(select(Device).where(Device.netbox_device_id == netbox_device_id))
-    if dup_nb_result.scalar_one_or_none():
-        raise LookupError(f"NetBox device {netbox_device_id} is already onboarded")
-
-    device = Device(
-        nso_instance=nso_instance,
-        nso_device_name=nso_device_name,
-        netbox_device_id=netbox_device_id,
-        mapping_status=MappingStatus.mapped,
-    )
-    db.add(device)
-    recovered: Device | LookupError | None = None
-    try:
-        # The settle counter is created WITH the device, in this same transaction: a terminal
-        # write may never create it (Appendix S §3.3), so every insert site owes one.
-        await db.flush()
-        await create_counter(db, device.id)
-        await db.commit()
-    except IntegrityError as exc:
-        # Lost a race with a concurrent onboard of the same device. The checks above are
-        # select-then-insert, so both callers can find nothing and both insert; the DB
-        # constraints (uq_device_nso_identity / uq_device_netbox_device_id) are what actually
-        # decide. Re-read the winner under a row lock and finish any missing link. A duplicate
-        # row here would be permanent (the scope reconcile keeps every row it sees).
-        await db.rollback()
-        if _violated_constraint(exc) not in {_IDENTITY_CONSTRAINT, _NETBOX_DEVICE_ID_CONSTRAINT}:
-            raise
-        recovered = await _resolve_lost_insert(db, nso_instance, nso_device_name, netbox_device_id)
-    if isinstance(recovered, LookupError):
-        raise recovered
-    if recovered is not None:
-        return recovered
-    await db.refresh(device)
-    logger.info("device.onboarded", **device_fields(device_id=device.id))
-    return device
+    return await _onboard_under_claim(db, nso_instance, nso_device_name, netbox_device_id, fence, reg, job_id)
 
 
 async def _onboard_under_claim(
@@ -382,6 +268,7 @@ async def _onboard_under_claim(
     nso_instance: str,
     nso_device_name: str,
     netbox_device_id: int,
+    fence: ProvisionFence,
     reg: ClaimRegistration,
     job_id: int | None,
 ) -> Device:
@@ -424,7 +311,9 @@ async def _onboard_under_claim(
                 # An insert lost, yet the pair still does not exist: the conflict was on
                 # netbox_device_id, so another NSO node holds it. Retrying cannot help.
                 raise LookupError(f"NetBox device {netbox_device_id} is already onboarded")
-            device = await _insert_device_with_claim(db, nso_instance, nso_device_name, netbox_device_id, reg, job_id)
+            device = await _insert_device_with_claim(
+                db, nso_instance, nso_device_name, netbox_device_id, fence, reg, job_id
+            )
             if device is not None:
                 return device
             # Lost the insert: the winner is now an ordinary existing Device. Re-discover it
@@ -437,7 +326,7 @@ async def _onboard_under_claim(
         )
         if acquired is not None:
             try:
-                device = await _link_existing_under_claim(db, acquired, existing_id, netbox_device_id, reg)
+                device = await _link_existing_under_claim(db, acquired, existing_id, netbox_device_id, fence, reg)
             except BaseException:
                 # Only while UNREGISTERED: once the run owns the claim the worker's outer
                 # path owns the release, and releasing here would strand the job. Roll the
@@ -476,11 +365,34 @@ def _remaining_ms(deadline: float) -> int:
     return max(1, int((deadline - time.monotonic()) * 1000))
 
 
+async def _admit_provision_fence(db: AsyncSession, netbox_device_id: int, fence: ProvisionFence) -> NetboxLink | None:
+    """Lock the NetBox device's fence and judge the attempt: the fence to advance, or None on a replay."""
+    link = await lock_netbox_link(db, netbox_device_id)
+    verdict = judge(fence.link_seq, fence.op, link)
+    if verdict is Verdict.STALE:
+        admitted = link.link_seq
+        await db.rollback()
+        logger.warning(
+            "device.provision_mapping_stale",
+            netbox_device_id=netbox_device_id,
+            link_seq=fence.link_seq,
+            admitted_link_seq=admitted,
+        )
+        raise ProvisionLinkStale(_PROVISION_LINK_STALE)
+    return link if verdict is Verdict.ADMIT else None
+
+
+def _settle_provision_fence(link: NetboxLink, fence: ProvisionFence, device_id: int) -> None:
+    advance(link, fence.link_seq, fence.op, {"outcome": "mapped", "device_id": device_id})
+    set_key(link, fence.key)
+
+
 async def _insert_device_with_claim(
     db: AsyncSession,
     nso_instance: str,
     nso_device_name: str,
     netbox_device_id: int,
+    fence: ProvisionFence,
     reg: ClaimRegistration,
     job_id: int | None,
 ) -> Device | None:
@@ -495,7 +407,14 @@ async def _insert_device_with_claim(
     Registration follows the COMMIT with no await in between, deliberately: anything that
     can raise or be cancelled there would leave a durable claim that the worker still reads
     as claimless — no guard, no release, no recovery until the reaper.
+
+    The NetBox device's fence is locked first. A replay finds no device here only when the
+    attempt's device was deleted after its mapping, so it is refused rather than recreated.
     """
+    link = await _admit_provision_fence(db, netbox_device_id, fence)
+    if link is None:
+        await db.rollback()
+        raise ProvisionLinkStale(_PROVISION_LINK_STALE)
     dup_nb = await db.scalar(select(Device.id).where(Device.netbox_device_id == netbox_device_id))
     if dup_nb is not None:
         await db.rollback()
@@ -514,6 +433,7 @@ async def _insert_device_with_claim(
         db.add(DeviceClaim(device_id=device.id, claim_token=token, purpose="job", job_id=job_id))
         # Same transaction as the device, like every other insert site (Appendix S §3.3).
         await create_counter(db, device.id)
+        _settle_provision_fence(link, fence, device.id)
         await db.commit()
     except IntegrityError as exc:
         # Provably before COMMIT: a concurrent onboard of the same node or netbox id won.
@@ -548,6 +468,7 @@ async def _link_existing_under_claim(
     acquired: ClaimRegistration,
     device_id: int,
     netbox_device_id: int,
+    fence: ProvisionFence,
     reg: ClaimRegistration,
 ) -> Device | None:
     """Re-read and revalidate the existing Device under the claim. None if it vanished.
@@ -559,8 +480,12 @@ async def _link_existing_under_claim(
     Registers *reg* — with no await between the decision and the registration — on every
     path that keeps the claim, so the run and the worker never disagree about ownership.
     Every path that gives the claim back leaves *reg* unregistered.
+
+    The NetBox device's fence is locked between the claim and the device row. A refused
+    mapping leaves it as it was; a replay of an admitted attempt does not write it again.
     """
-    await lock_claim(db, acquired)  # claim -> devices, per §3.9
+    await lock_claim(db, acquired)  # claim -> netbox_link -> devices, per §3.9 and #1930
+    link = await _admit_provision_fence(db, netbox_device_id, fence)
     existing = await db.scalar(select(Device).where(Device.id == device_id).with_for_update())
     if existing is None:
         await db.rollback()
@@ -569,10 +494,14 @@ async def _link_existing_under_claim(
     # load on an async session raises MissingGreenlet instead of the intended error.
     linked_to = existing.netbox_device_id
 
-    # Already linked to THIS NetBox device → idempotent no-op; nothing to write.
+    # Already linked to THIS NetBox device → idempotent; only an admitted fence is written.
     if linked_to == netbox_device_id:
+        if link is None:
+            await db.rollback()
+        else:
+            _settle_provision_fence(link, fence, device_id)
+            await db.commit()
         reg.register(*acquired.identity())
-        await db.rollback()
         return await db.get(Device, device_id)
     # Linked to a DIFFERENT NetBox device → genuine conflict; never silently repoint it.
     if linked_to is not None:
@@ -594,6 +523,8 @@ async def _link_existing_under_claim(
 
     existing.netbox_device_id = netbox_device_id
     existing.mapping_status = MappingStatus.mapped
+    if link is not None:
+        _settle_provision_fence(link, fence, device_id)
     conflict = await _commit_adoption_or_conflict(db, netbox_device_id)
     if conflict is not None:
         raise conflict
@@ -618,6 +549,15 @@ def _step_classifications(steps: list[dict]) -> list[dict[str, str]]:
     return [{key: step[key] for key in _SAFE_STEP_KEYS if key in step} for step in steps]
 
 
+def _provision_fence(
+    netbox_device_id: int | None, link_seq: int | None, provision_attempt_id: uuid.UUID
+) -> ProvisionFence | None:
+    """Return the mapping's fence; a mapping needs a NetBox device and a link sequence together."""
+    if (netbox_device_id is None) != (link_seq is None):
+        raise ValueError("a provision mapping needs both netbox_device_id and link_seq, or neither")
+    return ProvisionFence(link_seq, provision_attempt_id) if link_seq is not None else None
+
+
 async def provision_nso_device(
     db: AsyncSession,
     *,
@@ -632,7 +572,9 @@ async def provision_nso_device(
     admin_state: str = "unlocked",
     do_sync: bool = True,
     oob_ip: IPv4Address | IPv6Address | None = None,
-    reg: ClaimRegistration | None = None,
+    link_seq: int | None = None,
+    provision_attempt_id: uuid.UUID,
+    reg: ClaimRegistration,
     job_id: int | None = None,
 ) -> dict:
     """Provision a device INTO NSO and bring it up, then map it in the adapter.
@@ -642,7 +584,8 @@ async def provision_nso_device(
       2. ssh fetch-host-keys (TOFU) — needs the device reachable
       3. set admin-state (unlocked)
       4. sync-from (pull running config into CDB) — non-fatal; normal sync retries
-      5. create the adapter Device mapping row (if ``netbox_device_id`` given)
+      5. create the adapter Device mapping row (if ``netbox_device_id`` given), fenced on
+         the NetBox device by *link_seq* as operation ``("provision", provision_attempt_id)``
 
     ``ned_type`` (the NSO ``device-type`` transport) is derived from ``ned_id`` when
     not given; an explicit value that contradicts the ned_id raises ValueError
@@ -666,6 +609,7 @@ async def provision_nso_device(
         raise ValueError("NSO instance not found in config")
 
     device_type = resolve_device_type(ned_id, ned_type)
+    fence = _provision_fence(netbox_device_id, link_seq, provision_attempt_id)
 
     client = get_nso_client(nso_instance)
     steps: list[dict] = []
@@ -731,6 +675,7 @@ async def provision_nso_device(
                 device_name,
                 netbox_device_id,
                 steps,
+                fence=fence,
                 reg=reg,
                 job_id=job_id,
             )
@@ -754,6 +699,7 @@ async def provision_nso_device(
         device_name,
         netbox_device_id,
         steps,
+        fence=fence,
         reg=reg,
         job_id=job_id,
     )
@@ -840,30 +786,36 @@ async def _map_provisioned_device(
     netbox_device_id: int | None,
     steps: list[dict],
     *,
-    reg: ClaimRegistration | None = None,
+    fence: ProvisionFence | None,
+    reg: ClaimRegistration,
     job_id: int | None = None,
 ) -> int | None:
     """Create the adapter mapping and return its ID when a NetBox device is supplied.
 
     Claim acquisition failures propagate before the post-map refresh.
     """
+    if netbox_device_id is None or fence is None:
+        return None
     device_id = None
-    if netbox_device_id is not None:
-        try:
-            row = await onboard_device(db, nso_instance, device_name, netbox_device_id, reg=reg, job_id=job_id)
-            device_id = row.id
-            steps.append({"step": "adapter_mapping", "status": "ok"})
-        except DeviceIdentityRefused as exc:
-            steps.append(
-                {
-                    "step": "adapter_mapping",
-                    "status": "exists",
-                    "failure": failure_detail(exc),
-                    "reason": exc.reason,
-                }
-            )
-        except LookupError as exc:
-            steps.append({"step": "adapter_mapping", "status": "exists", "failure": failure_detail(exc)})
+    try:
+        row = await onboard_device(db, nso_instance, device_name, netbox_device_id, fence=fence, reg=reg, job_id=job_id)
+        device_id = row.id
+        steps.append({"step": "adapter_mapping", "status": "ok"})
+    except ProvisionLinkStale as exc:
+        steps.append(
+            {"step": "adapter_mapping", "status": "stale", "failure": failure_detail(exc), "reason": "link_stale"}
+        )
+    except DeviceIdentityRefused as exc:
+        steps.append(
+            {
+                "step": "adapter_mapping",
+                "status": "exists",
+                "failure": failure_detail(exc),
+                "reason": exc.reason,
+            }
+        )
+    except LookupError as exc:
+        steps.append({"step": "adapter_mapping", "status": "exists", "failure": failure_detail(exc)})
     return device_id
 
 
@@ -873,7 +825,12 @@ async def rekey_device(
     nso_instance: str | None = None,
     nso_device_name: str | None = None,
 ) -> Device:
-    """Atomically change source identity and invalidate every read publication."""
+    """Change the source identity and invalidate every read publication. The caller commits.
+
+    Takes the all-family fences for the device and keeps them to the caller's commit. A same
+    identity is a no-op that keeps the epoch. A lost identity race raises
+    :class:`DeviceIdentityRefused` after the failed flush, and the caller must roll back.
+    """
     from sqlalchemy import delete, update
 
     cfg = get_config()
@@ -887,13 +844,12 @@ async def rekey_device(
         await outcome_store.acquire_family_fence(db, device_id, family)
     # Another rekey may have committed while this request was waiting for the
     # canonical all-family fence. Re-read identity and generation under the fence.
+    await db.flush()
     await db.refresh(device)
 
     target_instance = nso_instance if nso_instance is not None else device.nso_instance
     target_name = nso_device_name if nso_device_name is not None else device.nso_device_name
     if (target_instance, target_name) == (device.nso_instance, device.nso_device_name):
-        await db.commit()  # release transaction-scoped advisory locks
-        await db.refresh(device)
         return device
     # Check that the target pair is not already claimed while publication is fenced.
     dup = await db.execute(
@@ -915,7 +871,7 @@ async def rekey_device(
 
     # The fences lock (device_id, family) and cannot serialize two devices onto one identity,
     # so uq_device_nso_identity is what actually decides a lost race. The violation can surface
-    # at any autoflush in the teardown below, not only at the commit.
+    # at any autoflush in the teardown below, not only at the final flush.
     identity_claimed = False
     try:
         device.nso_instance = target_instance
@@ -980,9 +936,8 @@ async def rekey_device(
         device.last_sync_status = None
         device.degraded_surfaces = None
 
-        await db.commit()
+        await db.flush()
     except IntegrityError as exc:
-        await db.rollback()
         # The try covers the whole mutation, teardown deletes included, so only the identity
         # constraint may be reported as a lost identity race. Anything else is a real fault.
         if _violated_constraint(exc) != _IDENTITY_CONSTRAINT:
@@ -993,7 +948,6 @@ async def rekey_device(
         logger.warning("device.rekey_refused", reason="identity_claimed", device_id=device_id)
         raise DeviceIdentityRefused(_IDENTITY_CLAIMED, reason="identity_claimed")
 
-    await db.refresh(device)
     logger.info("device.rekeyed", **device_fields(device_id=device.id))
     return device
 
@@ -1014,25 +968,18 @@ def intent_root_models() -> list[Any]:
 
 
 async def offboard_device(db: AsyncSession, device: Device) -> None:
-    """Remove all adapter state for a device. Does not modify NetBox.
+    """Remove all adapter state for a device in the caller's transaction. Does not modify NetBox.
 
-    Holds the device claim for the whole teardown, so it can never dismantle a device a
-    runner (or the tombstone sweeper) is working on, and takes its locks in §3.9's order:
+    The caller holds the device claim's row lock and commits; the device delete cascades the
+    claim row away with it. Locks follow §3.9's order:
     ``device_claim -> devices -> device_generation_counter -> intent/children -> jobs``.
     Deleting the intent roots explicitly, BEFORE ``jobs``, is what removes the deadlock
     against an intent endpoint that holds an intent row and reaches for the queued apply
     winner. Leaving them to ``db.delete(device)``'s cascade puts them after the job null-out.
-
-    Raises :class:`ClaimUnavailableError` when the device stays claimed for the whole
-    wait budget.
     """
     from sqlalchemy import delete, update
 
-    from nso_adapter.core.claim import (
-        acquire_claim_or_refuse,
-        terminalize_offboard_orphans_bulk,
-        terminalize_queued_bulk,
-    )
+    from nso_adapter.core.claim import terminalize_offboard_orphans_bulk, terminalize_queued_bulk
     from nso_adapter.store.models import (
         DeviceGenerationCounter,
         InterfaceAttrState,
@@ -1042,60 +989,74 @@ async def offboard_device(db: AsyncSession, device: Device) -> None:
     )
 
     device_id = device.id
-    reg = await acquire_claim_or_refuse(device_id, "teardown", timeout_s=get_config().intent_claim_wait_seconds)
+    await db.execute(select(Device.id).where(Device.id == device_id).with_for_update())
+    await db.execute(delete(DeviceGenerationCounter).where(DeviceGenerationCounter.device_id == device_id))
+
+    for model in intent_root_models():
+        await db.execute(delete(model).where(model.device_id == device_id))
+
+    # Delete in FK dependency order to avoid cascade-load on lazy="raise" relationships
+    iface_ids_result = await db.execute(select(DbInterface.id).where(DbInterface.device_id == device_id))
+    iface_ids = list(iface_ids_result.scalars().all())
+    if iface_ids:
+        await db.execute(delete(InterfaceAttrState).where(InterfaceAttrState.interface_id.in_(iface_ids)))
+        # Restrictive FK (no ondelete) and the interface delete below is bulk SQL, which
+        # bypasses the ORM relationship cascade — without this the delete raises.
+        await db.execute(delete(InterfaceIntent).where(InterfaceIntent.interface_id.in_(iface_ids)))
+        # This one's FK does carry ON DELETE CASCADE; deleted explicitly anyway so the
+        # asymmetry with InterfaceIntent above is not read as an oversight.
+        await db.execute(delete(InterfaceIpIntent).where(InterfaceIpIntent.interface_id.in_(iface_ids)))
+    await db.execute(delete(DbInterface).where(DbInterface.device_id == device_id))
+    await db.execute(delete(ManagedScope).where(ManagedScope.device_id == device_id))
+    await db.flush()
+
+    # Jobs last, and QUEUED rows are terminalized before the null-out: nulling a queued
+    # job manufactures a non-provision claimless job, which breaks the worker's
+    # claimless bypass — it would dispatch it with device_id=None against a device that
+    # no longer exists.
+    await terminalize_queued_bulk(
+        db,
+        device_id,
+        error={
+            "code": "device_offboarded",
+            "message": "The device was offboarded before this job ran",
+            "detail": {},
+        },
+    )
+    # The caller's claim proves residual non-terminal jobs are orphaned executions.
+    await terminalize_offboard_orphans_bulk(
+        db,
+        device_id,
+        error={
+            "code": "device_offboarded_orphan",
+            "message": "The device was offboarded after this job lost its worker",
+            "detail": {},
+        },
+    )
+    # Null-out device_id on jobs so history is preserved (device_id is nullable by design)
+    await db.execute(update(Job).where(Job.device_id == device_id).values(device_id=None))
+    await db.delete(device)
+    await db.flush()
+    logger.info("device.offboarded", device_id=device_id)
+
+
+async def teardown_device(db: AsyncSession, device: Device) -> None:
+    """Offboard *device* under its own ``teardown`` claim, and commit.
+
+    The bare-id delete's path (provision cleanup, #1937). It can never dismantle a device a
+    runner (or the tombstone sweeper) is working on. Raises :class:`ClaimUnavailableError`
+    when the device stays claimed for the whole wait budget.
+    """
+    from nso_adapter.core.claim import acquire_claim_or_refuse
+
+    reg = await acquire_claim_or_refuse(device.id, "teardown", timeout_s=get_config().intent_claim_wait_seconds)
     # The device delete cascades the claim row away with it, so a release afterwards would
     # find nothing and report a lost claim. Released here only when the teardown did NOT
     # get that far.
     claim_survives = True
     try:
         await lock_claim(db, reg)  # the guard, held to commit
-        await db.execute(select(Device.id).where(Device.id == device_id).with_for_update())
-        await db.execute(delete(DeviceGenerationCounter).where(DeviceGenerationCounter.device_id == device_id))
-
-        for model in intent_root_models():
-            await db.execute(delete(model).where(model.device_id == device_id))
-
-        # Delete in FK dependency order to avoid cascade-load on lazy="raise" relationships
-        iface_ids_result = await db.execute(select(DbInterface.id).where(DbInterface.device_id == device_id))
-        iface_ids = list(iface_ids_result.scalars().all())
-        if iface_ids:
-            await db.execute(delete(InterfaceAttrState).where(InterfaceAttrState.interface_id.in_(iface_ids)))
-            # Restrictive FK (no ondelete) and the interface delete below is bulk SQL, which
-            # bypasses the ORM relationship cascade — without this the delete raises.
-            await db.execute(delete(InterfaceIntent).where(InterfaceIntent.interface_id.in_(iface_ids)))
-            # This one's FK does carry ON DELETE CASCADE; deleted explicitly anyway so the
-            # asymmetry with InterfaceIntent above is not read as an oversight.
-            await db.execute(delete(InterfaceIpIntent).where(InterfaceIpIntent.interface_id.in_(iface_ids)))
-        await db.execute(delete(DbInterface).where(DbInterface.device_id == device_id))
-        await db.execute(delete(ManagedScope).where(ManagedScope.device_id == device_id))
-        await db.flush()
-
-        # Jobs last, and QUEUED rows are terminalized before the null-out: nulling a queued
-        # job manufactures a non-provision claimless job, which breaks the worker's
-        # claimless bypass — it would dispatch it with device_id=None against a device that
-        # no longer exists.
-        await terminalize_queued_bulk(
-            db,
-            device_id,
-            error={
-                "code": "device_offboarded",
-                "message": "The device was offboarded before this job ran",
-                "detail": {},
-            },
-        )
-        # The teardown claim proves residual non-terminal jobs are orphaned executions.
-        await terminalize_offboard_orphans_bulk(
-            db,
-            device_id,
-            error={
-                "code": "device_offboarded_orphan",
-                "message": "The device was offboarded after this job lost its worker",
-                "detail": {},
-            },
-        )
-        # Null-out device_id on jobs so history is preserved (device_id is nullable by design)
-        await db.execute(update(Job).where(Job.device_id == device_id).values(device_id=None))
-        await db.delete(device)
+        await offboard_device(db, device)
         await db.commit()
         claim_survives = False
     finally:
@@ -1105,34 +1066,20 @@ async def offboard_device(db: AsyncSession, device: Device) -> None:
             with suppress(Exception):
                 await db.rollback()
             await release_claim(reg)
-    logger.info("device.offboarded", device_id=device_id)
 
 
 async def set_scope(db: AsyncSession, device: Device, attributes: list[str]) -> list[ManagedScope]:
-    """Replace the managed-scope attribute list for a device."""
-    from sqlalchemy import select
-
+    """Replace the managed-scope attribute list for a device. The caller commits."""
     existing_result = await db.execute(select(ManagedScope).where(ManagedScope.device_id == device.id))
     existing = {s.attribute: s for s in existing_result.scalars().all()}
     desired = set(attributes)
 
-    # Remove rows no longer in scope
     for attr, row in list(existing.items()):
         if attr not in desired:
             await db.delete(row)
+    for attr in desired - existing.keys():
+        db.add(ManagedScope(device_id=device.id, attribute=attr))
+    await db.flush()
 
-    # Add new rows
-    new_rows: list[ManagedScope] = []
-    for attr in desired:
-        if attr not in existing:
-            row = ManagedScope(device_id=device.id, attribute=attr)
-            db.add(row)
-            new_rows.append(row)
-        else:
-            new_rows.append(existing[attr])
-
-    await db.commit()
-
-    # Re-query to get the final committed list
     result = await db.execute(select(ManagedScope).where(ManagedScope.device_id == device.id))
     return list(result.scalars().all())

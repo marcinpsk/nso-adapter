@@ -2,7 +2,7 @@
 # Copyright (C) 2025 Marcin Zieba <marcinpsk@gmail.com>
 """Golden-body tests — the actions router.
 
-The five ``_trigger`` POSTs (sync / detect-drift / connect / sync-notify / apply) and
+The ``_trigger`` POSTs (sync / detect-drift / connect / apply) and
 force-removal all return the same ``{"job_id": <int>}`` envelope (202). apply-diff
 (GET) returns ``{device_id, outformat, diffs, generation_id, document_digest}`` where ``diffs`` is a
 ``{scope: native_delta}`` map. The dry-run delegate (``collect_apply_diff``) reaches
@@ -25,16 +25,6 @@ AUTH = {"Authorization": f"Bearer {VALID_TOKEN}"}
 async def test_action_sync_job_trigger_golden(adapter_client):
     device_id = await seed_device(nso_device_name="act-sync", netbox_device_id=501)
     resp = await adapter_client.post(f"/api/v1/devices/{device_id}/actions/sync", headers=AUTH)
-    assert resp.status_code == 202
-    body = resp.json()
-    assert set(body) == {"job_id"}
-    assert isinstance(body["job_id"], int)
-
-
-@pytest.mark.anyio
-async def test_sync_notify_job_trigger_golden(adapter_client):
-    device_id = await seed_device(nso_device_name="act-notify", netbox_device_id=502)
-    resp = await adapter_client.post(f"/api/v1/devices/{device_id}/sync-notify", headers=AUTH)
     assert resp.status_code == 202
     body = resp.json()
     assert set(body) == {"job_id"}

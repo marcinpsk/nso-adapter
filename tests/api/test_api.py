@@ -93,21 +93,6 @@ async def test_action_unknown_device(adapter_client):
     assert resp.json()["error"]["code"] == "not_found"
 
 
-async def test_onboard_requires_auth(adapter_client):
-    resp = await adapter_client.post("/api/v1/devices", json={})
-    assert resp.status_code == 401
-
-
-async def test_sync_notify_unknown_device(adapter_client):
-    """sync-notify on unknown device returns 404."""
-    resp = await adapter_client.post(
-        "/api/v1/devices/9999/sync-notify",
-        headers={"Authorization": f"Bearer {VALID_TOKEN}"},
-    )
-    assert resp.status_code == 404
-    assert resp.json()["error"]["code"] == "not_found"
-
-
 async def test_apply_unknown_device_returns_404(adapter_client):
     resp = await adapter_client.post(
         "/api/v1/devices/9999/actions/apply",

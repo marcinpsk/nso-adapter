@@ -53,7 +53,7 @@ async def test_put_bgp_intent_checks_auth_before_push_sequence(adapter_client):
     resp = await adapter_client.put(
         f"/api/v1/devices/{device_id}/bgp-intent",
         json={"routers": [MINIMAL_ROUTER]},
-        headers={"X-Push-Seq": "abc"},
+        headers={"X-Push-Seq": "abc", "X-Link-Control-Seq": "0"},
     )
 
     assert resp.status_code == 401
@@ -496,7 +496,7 @@ async def test_clearing_retained_redistribution_retracts_only_that_leaf(adapter_
     first = await adapter_client.put(
         f"/api/v1/devices/{device_id}/bgp-intent",
         json={"routers": [_router_with_redist([entry])]},
-        headers=AUTH | {"X-Push-Seq": f"91{seq_tag}1"},
+        headers=AUTH | {"X-Push-Seq": f"91{seq_tag}1", "X-Link-Control-Seq": "0"},
     )
     assert first.status_code == 200
 
@@ -504,7 +504,7 @@ async def test_clearing_retained_redistribution_retracts_only_that_leaf(adapter_
     second = await adapter_client.put(
         f"/api/v1/devices/{device_id}/bgp-intent",
         json={"routers": [_router_with_redist([cleared])]},
-        headers=AUTH | {"X-Push-Seq": f"91{seq_tag}2"},
+        headers=AUTH | {"X-Push-Seq": f"91{seq_tag}2", "X-Link-Control-Seq": "0"},
     )
     assert second.status_code == 200
 

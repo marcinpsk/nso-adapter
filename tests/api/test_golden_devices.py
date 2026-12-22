@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025 Marcin Zieba <marcinpsk@gmail.com>
-"""Golden-body tests — the devices router (list / get / by-nso / onboard / provision / rekey).
+"""Golden-body tests — the devices router (list / get / by-nso).
 
 S2 orchestration. Every device response is built from ``_device_out`` (always-present
 keys, nullables emitted as null) plus additive keys the caller layers on:
   * ``list``    adds ``sync_state_summary`` (a ``dict[str,int]`` — managed_interfaces + one
-                key per SyncState value);
+                key per SyncState value) and ``link_key``;
   * ``get``     adds ``scope`` + ``last_job_id`` + ``failover`` (the failover sub-object emits
                 all 13 keys, nullables as null);
-  * ``by-nso``  adds ``scope`` + ``last_job_id`` (NO failover key at all);
-  * ``onboard`` / ``rekey`` return the bare ``_device_out`` shape.
+  * ``by-nso``  adds ``scope`` + ``last_job_id`` (NO failover key at all).
 
 The single ``DeviceOut`` model carries the additive fields as unset-by-default optionals and
 the endpoints use ``response_model_exclude_unset=True`` so an absent key stays absent — the
@@ -113,8 +112,48 @@ async def test_list_devices_golden(adapter_client):
             "last_sync_status": None,
             "degraded_surfaces": None,
             "sync_state_summary": {**_ZERO_SUMMARY, "managed_interfaces": 1, "accepted": 1},
+            "link_key": None,
         }
     ]
+
+
+@pytest.mark.anyio
+async def test_list_devices_reports_the_link_key_of_each_netbox_device(adapter_client):
+    """The orphan pass reads which operation holds each NetBox device (#1930, v2 r3 change 2)."""
+    from uuid import UUID
+
+    from sqlalchemy.dialects.postgresql import insert
+
+    from nso_adapter.store.models import NetboxLink
+
+    attempt = UUID("8f1d0d9e-7a51-4d3a-9b8e-000000000001")
+    bound = await seed_device(nso_device_name="dev-bound", netbox_device_id=201)
+    provisioned = await seed_device(nso_device_name="dev-provisioned", netbox_device_id=202)
+    retired_key = await seed_device(nso_device_name="dev-keyless", netbox_device_id=203)
+    unlinked = await seed_device(nso_device_name="dev-unlinked", netbox_device_id=None)
+    stored = {"status_code": 200, "body": {}}
+    async with session() as db:
+        for values in (
+            {"netbox_device_id": 201, "last_op_kind": "bind", "last_op_id": "17", "key_management": 17},
+            {
+                "netbox_device_id": 202,
+                "last_op_kind": "provision",
+                "last_op_id": str(attempt),
+                "key_provision_attempt": attempt,
+            },
+            {"netbox_device_id": 203, "last_op_kind": "retire", "last_op_id": "3"},
+        ):
+            await db.execute(insert(NetboxLink).values(link_seq=4, last_result=stored, admitted_at=TS, **values))
+        await db.commit()
+
+    body = (await adapter_client.get("/api/v1/devices", headers=AUTH)).json()
+
+    assert {row["id"]: row["link_key"] for row in body} == {
+        bound: {"kind": "management", "management_key": 17},
+        provisioned: {"kind": "provision", "provision_attempt_id": str(attempt)},
+        retired_key: None,
+        unlinked: None,
+    }
 
 
 @pytest.mark.anyio
@@ -206,28 +245,3 @@ async def test_get_device_by_nso_golden(adapter_client):
         "scope": {"attributes": ["description"]},
         "last_job_id": None,
     }
-
-
-@pytest.mark.anyio
-async def test_onboard_device_golden(adapter_client_with_nso):
-    """POST /devices returns the bare _device_out shape (no additive keys), status 201."""
-    resp = await adapter_client_with_nso.post(
-        "/api/v1/devices",
-        json={"nso_instance": "nso-dev", "nso_device_name": "dev-onboard", "netbox_device_id": 105},
-        headers=AUTH,
-    )
-    assert resp.status_code == 201
-    body = resp.json()
-    assert body == {
-        "id": body["id"],
-        "nso_instance": "nso-dev",
-        "nso_device_name": "dev-onboard",
-        "device_ref": device_ref("nso-dev", "dev-onboard"),
-        "netbox_device_id": 105,
-        "source_epoch": 1,
-        "mapping_status": "mapped",
-        "last_sync_at": None,
-        "last_sync_status": None,
-        "degraded_surfaces": None,
-    }
-    assert isinstance(body["id"], int)

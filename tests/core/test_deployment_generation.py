@@ -526,7 +526,7 @@ async def test_the_push_sequence_travels_from_the_header_into_the_generation(ada
     resp = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent",
         json={"vlans": [{"vlan_id": 11, "name": "MGMT"}]},
-        headers={"Authorization": f"Bearer {VALID_TOKEN}", "X-Push-Seq": "4711"},
+        headers={"Authorization": f"Bearer {VALID_TOKEN}", "X-Push-Seq": "4711", "X-Link-Control-Seq": "0"},
     )
     assert resp.status_code == 200
 

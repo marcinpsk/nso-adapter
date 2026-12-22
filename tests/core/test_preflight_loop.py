@@ -159,7 +159,7 @@ async def test_preflight_flex_algo_refusal_admits_isis(adapter_client, monkeypat
         response = await adapter_client.put(
             f"/api/v1/devices/{device.id}/{endpoint}-intent?store_only=true",
             json=payload,
-            headers=AUTH | {"X-Push-Seq": "41"},
+            headers=AUTH | {"X-Push-Seq": "41", "X-Link-Control-Seq": "0"},
         )
         assert response.status_code == 200, response.text
     record = refusal(
@@ -531,7 +531,7 @@ async def test_guard_block_drops_only_stream_owning_orphan(adapter_client, monke
         json={
             "attributes": [{"interface": "GigabitEthernet0/3", "attribute": "description", "intent_value": "updated B"}]
         },
-        headers=AUTH | {"X-Push-Seq": "42"},
+        headers=AUTH | {"X-Push-Seq": "42", "X-Link-Control-Seq": "0"},
     )
     assert response.status_code == 200, response.text
     transport.fake.service = []
@@ -737,7 +737,7 @@ async def test_abandoned_refused_immediate_promotion_blocks_unrelated_apply_as_b
     response = await adapter_client.put(
         f"/api/v1/devices/{device.id}/ip-intent?delete_origin=true",
         json={"addresses": [addresses[0]]},
-        headers=AUTH | {"X-Push-Seq": "42"},
+        headers=AUTH | {"X-Push-Seq": "42", "X-Link-Control-Seq": "0"},
     )
     assert response.status_code == 200, response.text
     await run_next(device.id)

@@ -117,21 +117,25 @@ def debug_logs():
             structlog.reset_defaults()
 
 
-# Every in-protocol intent PUT REQUIRES X-Push-Seq (a header-less delivery is a 422), so a
-# test that pushes is a claim sender like any other. The counter only ever increases, and
-# starts above every sequence any test spells out, so an auto-keyed push can never be judged
-# stale against a hand-written one. Sequences are compared per (device, stream); the tests
+# Every in-protocol intent PUT REQUIRES X-Push-Seq and X-Link-Control-Seq (a header-less
+# delivery is a 422), so a test that pushes is a claim sender like any other. The counter
+# only ever increases, and starts above every sequence any test spells out, so an auto-keyed
+# push can never be judged stale against a hand-written one. Sequences are compared per (device, stream); the tests
 # seed their own devices, so xdist workers each running this counter cannot collide.
 _push_seq_counter = itertools.count(1_000_000)
 
 
 def push_seq(seq: int | None = None) -> dict[str, str]:
-    """The ``X-Push-Seq`` header for one delivery — merge it into a test's auth headers.
+    """The delivery headers for one intent PUT — merge them into a test's auth headers.
 
-    Pass *seq* only when the test asserts on the sequence itself (a replay, a stale
-    redelivery, a recorded receipt); otherwise take the next unused one.
+    ``X-Push-Seq``: pass *seq* only when the test asserts on the sequence itself (a replay,
+    a stale redelivery, a recorded receipt); otherwise take the next unused one.
+    ``X-Link-Control-Seq`` is 0, the ``control_link_seq`` of a device no link has touched.
     """
-    return {"X-Push-Seq": str(next(_push_seq_counter) if seq is None else seq)}
+    return {
+        "X-Push-Seq": str(next(_push_seq_counter) if seq is None else seq),
+        "X-Link-Control-Seq": "0",
+    }
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]

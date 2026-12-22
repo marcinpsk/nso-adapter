@@ -97,12 +97,12 @@ async def _count(model, device_id: int) -> int:
 
 
 async def _offboard(device_id: int) -> None:
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.models import Device
 
     async with session() as db:
         device = await db.get(Device, device_id)
-        await offboard_device(db, device)
+        await teardown_device(db, device)
 
 
 async def test_teardown_deletes_every_intent_root_including_interface_intent(adapter_client):
@@ -181,7 +181,7 @@ async def test_a_teardown_failure_after_the_guard_lock_neither_hangs_nor_leaks(a
     async with session() as db:
         device = await db.get(Device, device_id)
         with pytest.raises(RuntimeError):
-            await asyncio.wait_for(onboarding_mod.offboard_device(db, device), timeout=15)
+            await asyncio.wait_for(onboarding_mod.teardown_device(db, device), timeout=15)
 
     async with session() as db:
         assert await db.get(DeviceClaim, device_id) is None, "the claim leaked"

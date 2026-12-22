@@ -654,7 +654,7 @@ async def _notify_provision_complete(job_id: int) -> None:
         logger.warning("netbox.provision_complete_notify_failed", job_id=job_id, error=failure_detail(exc))
 
 
-async def _run_provision(job_id: int, device_id: int | None, reg: ClaimRegistration | None = None) -> None:
+async def _run_provision(job_id: int, device_id: int | None, reg: ClaimRegistration) -> None:
     """Run a queued device-onboarding job from its stored ``context`` parameters.
 
     Provision has no ``device_id`` (the adapter Device row may be created mid-job);
@@ -677,20 +677,25 @@ async def _run_provision(job_id: int, device_id: int | None, reg: ClaimRegistrat
     logger.info("job.provision.start", job_id=job_id)
 
     async with session() as db:
-        context = await db.scalar(select(Job.context).where(Job.id == job_id))
-        if context is None and await db.scalar(select(Job.id).where(Job.id == job_id)) is None:
+        stored = (await db.execute(select(Job.context, Job.provision_attempt_id).where(Job.id == job_id))).one_or_none()
+        if stored is None:
             return
+        context, provision_attempt_id = stored
         try:
             params = ProvisionJobParams.model_validate(context)
+            if provision_attempt_id is None:
+                raise ValueError("a provision job carries its attempt id")
             result = await asyncio.wait_for(
-                provision_nso_device(db, **params.model_dump(), reg=reg, job_id=job_id), timeout=_JOB_TIMEOUT
+                provision_nso_device(
+                    db, **params.model_dump(), provision_attempt_id=provision_attempt_id, reg=reg, job_id=job_id
+                ),
+                timeout=_JOB_TIMEOUT,
             )
             # The terminal write is an effect performed on behalf of the claim once the run
             # has one, so it takes the row lock like every other guarded write. Without it a
             # run whose stale claim was revoked, and whose job recovery already
             # re-dispositioned, still commits `succeeded` over that disposition.
-            if reg is not None:
-                await lock_claim(db, reg)
+            await lock_claim(db, reg)
             # The device this run created is attached in the SAME statement as the terminal
             # status. UNSET means "leave it attached" — never "set NULL".
             provisioned_device_id = result.get("device_id")
@@ -699,7 +704,7 @@ async def _run_provision(job_id: int, device_id: int | None, reg: ClaimRegistrat
                 job_id,
                 status=JobStatus.succeeded,
                 expect=JobStatus.running,
-                run_attempt=reg.run_attempt if reg is not None else None,
+                run_attempt=reg.run_attempt,
                 result=result,
                 set_device_id=provisioned_device_id if provisioned_device_id is not None else UNSET,
             )

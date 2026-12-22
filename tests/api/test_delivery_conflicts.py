@@ -47,7 +47,7 @@ async def deliver_interface_config(api, device_id, seq):
     return await api.put(
         f"/api/v1/devices/{device_id}/intent",
         json=BODIES["interface_config"],
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 

@@ -19,6 +19,7 @@ import respx
 from sqlalchemy import func, select
 
 from nso_adapter.bindings.netbox.client import NetboxClient
+from nso_adapter.core.claim import ClaimRegistration
 from nso_adapter.nso.client import NsoClient
 from nso_adapter.store.models import Job, JobType
 from tests.conftest import VALID_TOKEN, session, start_job
@@ -82,7 +83,7 @@ async def _run_job(job_id: int, nso_client) -> list[dict]:
             patch("nso_adapter.core.importer.get_netbox_client", lambda: netbox),
         ):
             await start_job(job_id)
-            await _JOB_RUNNERS[JobType.provision](job_id, None)
+            await _JOB_RUNNERS[JobType.provision](job_id, None, ClaimRegistration())
         await netbox.aclose()
         return [json.loads(call.request.content) for call in route.calls]
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2026 Marcin Zieba <marcinpsk@gmail.com>
-"""APScheduler setup — periodic sync poll + scope reconcile from NetBox plugin."""
+"""APScheduler setup — periodic sync poll, intent reconcile and per-family refreshes."""
 
 from __future__ import annotations
 
@@ -13,15 +13,9 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from nso_adapter.config import get_config
 from nso_adapter.domain.diagnostics import device_fields
-from nso_adapter.nso.client import failure_detail
 
 logger = structlog.get_logger(__name__)
 _scheduler: AsyncIOScheduler | None = None
-
-# Scope reconcile safety valve: never auto-offboard more than this fraction of the managed
-# fleet in a single tick. A partial/empty (but 200-OK) plugin response would otherwise mass-
-# delete devices — the root cause of a past silent device disappearance.
-_OFFBOARD_MAX_FRACTION = 0.5
 
 
 async def _scheduled_sync_all() -> None:
@@ -54,120 +48,6 @@ async def _scheduled_sync_all() -> None:
                     )
             except Exception as exc:
                 logger.error("scheduler.sync_error", device_id=device.id, error=repr(exc))
-
-
-async def _journal_offboard(nb_client, device) -> None:
-    """Best-effort: record an auto-offboard on the NetBox device's journal (audit trail).
-
-    Skips silently when the device is gone from NetBox (nothing to journal to). Never
-    blocks the offboard — a journaling error is logged and swallowed.
-    """
-    try:
-        if not await nb_client.device_exists(device.netbox_device_id):
-            return
-        await nb_client.create_journal_entry(
-            device.netbox_device_id,
-            comments=(
-                f"NSO adapter auto-offboarded this device (adapter id {device.id}, NSO name "
-                f"{device.nso_device_name}): it is no longer in the plugin's NSO-managed scope, "
-                f"so its adapter-side mirror and intent were removed. Re-enable NSO management "
-                f"on this device to re-onboard it."
-            ),
-            kind="warning",
-        )
-    except Exception as exc:  # noqa: BLE001 — journaling is best-effort, never block the offboard
-        logger.warning("scheduler.scope_reconcile.journal_failed", device_id=device.id, error=repr(exc))
-
-
-async def _scheduled_scope_reconcile() -> None:
-    """Self-healing path: reconcile managed scope from the NetBox plugin model.
-
-    Aborts on any error — never interpret a NetBox outage as "everything deleted".
-    On success, offboards devices present in the adapter but absent from the plugin —
-    guarded so a partial/empty (but non-error) plugin response can never mass-delete.
-    """
-    from sqlalchemy import select
-
-    from nso_adapter.bindings.netbox.scope import fetch_all_scope
-    from nso_adapter.core.failover import upsert_failover_ips
-    from nso_adapter.core.importer import get_netbox_client
-    from nso_adapter.core.onboarding import offboard_device, set_scope
-    from nso_adapter.store.db import session
-    from nso_adapter.store.models import Device
-
-    nb_client = get_netbox_client()
-    if nb_client is None:
-        logger.debug("scheduler.scope_reconcile.skipped", reason="no_netbox_client")
-        return
-
-    try:
-        plugin_records = await fetch_all_scope(nb_client)
-    except Exception as exc:
-        logger.warning("scheduler.scope_reconcile.failed", error=repr(exc))
-        return  # abort wholesale — do not interpret outage as empty scope
-
-    plugin_by_nb_id = {r.netbox_device_id: r for r in plugin_records}
-
-    async with session() as db:
-        # (id, netbox_device_id) pairs — not ORM rows: the per-device commit/rollback below
-        # would expire pre-loaded Device instances, and touching an expired attr later triggers
-        # a lazy load that fails in the async greenlet context. Re-fetch a fresh row per iter.
-        rows = (
-            await db.execute(select(Device.id, Device.netbox_device_id).where(Device.netbox_device_id.is_not(None)))
-        ).all()
-
-        # SAFETY: a partial/empty (but 200-OK, so not caught above) plugin response must NEVER
-        # trigger a mass offboard — that once silently deleted managed devices. fetch_all_scope
-        # now follows pagination, so this only fires on a genuinely broken/partial body. Suppress
-        # ALL offboards this tick when the plugin returned nothing, or when offboarding would
-        # remove more than half the managed fleet at once; a legit single/handful offboard still
-        # proceeds (intentional bulk removal stays available via the explicit devices API).
-        offboard_candidates = [nb_id for (_id, nb_id) in rows if nb_id not in plugin_by_nb_id]
-        suppress_offboard = bool(offboard_candidates) and (
-            not plugin_records or len(offboard_candidates) > len(rows) * _OFFBOARD_MAX_FRACTION
-        )
-        if suppress_offboard:
-            logger.warning(
-                "scheduler.scope_reconcile.offboard_suppressed",
-                candidate_count=len(offboard_candidates),
-                managed_total=len(rows),
-                plugin_count=len(plugin_records),
-            )
-
-        for device_id, _nb_id in rows:
-            # Isolate + commit per device: set_scope/upsert_failover_ips document "caller
-            # commits" (and session never commits on exit), so each device's scope +
-            # primary/OOB IPs must be committed here or they're silently discarded. Per-device
-            # so one device raising (FK/constraint) can't abort the tick and skip every later
-            # device — roll its partial/poisoned work back and carry on with the rest.
-            try:
-                device = await db.get(Device, device_id)
-                if device is None:
-                    continue
-                netbox_device_id = device.netbox_device_id
-                if netbox_device_id is None:  # query predicate above guarantees this
-                    continue
-                plugin_rec = plugin_by_nb_id.get(netbox_device_id)
-                if plugin_rec is None:
-                    if suppress_offboard:
-                        continue  # keep the device — the plugin read looks under-complete
-                    await _journal_offboard(nb_client, device)
-                    logger.warning(
-                        "scheduler.scope_reconcile.offboarding",
-                        device_id=device.id,
-                        netbox_device_id=device.netbox_device_id,
-                    )
-                    await offboard_device(db, device)
-                else:
-                    # Validate addresses before set_scope commits the device transaction.
-                    await upsert_failover_ips(db, device, plugin_rec.primary_ip, plugin_rec.oob_ip)
-                    await set_scope(db, device, plugin_rec.attributes)
-                await db.commit()
-            except Exception as exc:
-                logger.warning(
-                    "scheduler.scope_reconcile.device_failed", device_id=device_id, error=failure_detail(exc)
-                )
-                await db.rollback()
 
 
 async def _scheduled_intent_reconcile() -> None:
@@ -741,7 +621,6 @@ class _JobSpec(NamedTuple):
 # Declarative registry of every periodic job. Order = registration order.
 _JOB_SPECS: tuple[_JobSpec, ...] = (
     _JobSpec(_scheduled_sync_all, "sync_all_devices", "poll_interval", None, False),
-    _JobSpec(_scheduled_scope_reconcile, "scope_reconcile", "scope_reconcile_interval", None, False),
     _JobSpec(_scheduled_intent_reconcile, "intent_reconcile", "scope_reconcile_interval", None, False),
     # Safety-net: no enable flag (self-healing must not be switchable off by a feature toggle);
     # gate_on_interval so an interval of 0 is the only way to disable it.

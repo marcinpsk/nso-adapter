@@ -66,13 +66,13 @@ INTENT_PUT_ENDPOINTS: dict[str, IntentEndpoint] = {
 }
 
 #: The PUT endpoints that are NOT intent deliveries and therefore carry no claim: the
-#: adapter's own failover configuration and the managed-scope declaration. The ratified
+#: adapter's own failover configuration and the link (#1930), which carries X-Link-Seq. The ratified
 #: #1503 contract also keeps lacp and switchport out of the protocol — those are POSTs, so
 #: they never reach this map.
 OUT_OF_PROTOCOL_PUTS: frozenset[str] = frozenset(
     {
         "/api/v1/config/failover",
-        "/api/v1/devices/{device_id}/scope",
+        "/api/v1/netbox-devices/{netbox_device_id}/link",
     }
 )
 
