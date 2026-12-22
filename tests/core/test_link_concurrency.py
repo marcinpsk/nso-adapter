@@ -392,21 +392,27 @@ async def test_one_request_never_outlasts_the_link_budget(
         assert await db.get(Device, device_id) is not None
 
 
-async def test_a_claim_release_after_the_budget_waits_no_longer_than_one_lock_bound(
+async def test_a_claim_release_outlasts_a_cancelled_effect_that_ends_within_its_statement_bound(
     adapter_client_with_nso, rival_engine, monkeypatch
 ):
-    """Another session takes the claim row after the cancelled effect; the release gives up after its bound."""
+    """Another session holds the claim row past 3 s after the budget cancel; the release waits it out."""
     import nso_adapter.core.link as link
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "release-bound"))).json()["device_id"]
     monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
-    monkeypatch.setattr(link, "_LINK_LOCK_TIMEOUT_MS", 2_000)
+    finished: list[float] = []
+
+    async def timed_bind():
+        resp = await put_link(client, 10, 6, link_body(1, "release-bound", attributes=("mtu",)))
+        finished.append(time.monotonic())
+        return resp
+
     maker = async_sessionmaker(rival_engine, expire_on_commit=False)
     async with maker() as fence_holder, maker() as claim_holder:
         await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
         started = time.monotonic()
-        bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "release-bound", attributes=("mtu",))))
+        bind = asyncio.create_task(timed_bind())
         await _wait_for_lock_wait(rival_engine)
         claim_lock = asyncio.create_task(
             claim_holder.execute(
@@ -414,15 +420,70 @@ async def test_a_claim_release_after_the_budget_waits_no_longer_than_one_lock_bo
             )
         )
         await _wait_for_lock_wait(rival_engine, count=2)
-        try:
-            resp = await asyncio.wait_for(bind, timeout=8)
-            elapsed = time.monotonic() - started
-        finally:
-            await claim_lock
-            await claim_holder.rollback()
-            await fence_holder.rollback()
+        await claim_lock
+        # The holder ends after the old 3 s release bound and inside the new one.
+        await asyncio.sleep(max(0.0, started + 1.0 + 4.0 - time.monotonic()))
+        await claim_holder.rollback()
+        resp = await asyncio.wait_for(bind, timeout=10)
+        await fence_holder.rollback()
+    assert await _claim_rows() == []
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
-    assert elapsed < 1.0 + 2.0 + 2.0
+    assert finished[0] - started >= 1.0 + 4.0
+    assert finished[0] - started < 1.0 + link.RELEASE_LOCK_TIMEOUT_MS / 1000 + 1.0
+
+
+@pytest.mark.parametrize("operation", ["bind", "retire"])
+async def test_every_effect_statement_runs_under_the_statement_bound(adapter_client_with_nso, monkeypatch, operation):
+    """The last statements of the effect, after job admission raised its own timeout, still carry the bound."""
+    import nso_adapter.core.link as link
+
+    client = adapter_client_with_nso
+    await put_link(client, 10, 5, link_body(1, "statement-bound"))  # leaves a queued sync to admit against
+    real_drop = link._drop_claims
+    bounds: list[str] = []
+
+    async def drop_and_read_bound(db, claims):
+        bounds.append(await db.scalar(sa.text("SHOW statement_timeout")))
+        await real_drop(db, claims)
+
+    monkeypatch.setattr(link, "_drop_claims", drop_and_read_bound)
+    if operation == "bind":
+        resp = await put_link(client, 10, 6, link_body(1, "statement-bound", attributes=("mtu",)))
+    else:
+        resp = await delete_link(client, 10, 6, retire_body(31, 1, mkey(1)))
+    assert resp.status_code == 200, resp.text
+    assert bounds == ["4s"]
+
+
+async def test_the_reaper_clears_a_stranded_link_claim_long_before_other_claims(adapter_client_with_nso):
+    from datetime import UTC, datetime, timedelta
+
+    import nso_adapter.core.link as link
+    from nso_adapter.core.claim import (
+        CLAIM_STALE_AFTER,
+        LINK_CLAIM_STALE_AFTER,
+        acquire_claim,
+        release_claim,
+        revoke_stale_claims,
+    )
+
+    # A link claim never lives past the request budget and its release bound.
+    assert LINK_CLAIM_STALE_AFTER > link.LINK_REQUEST_BUDGET_S + link.RELEASE_LOCK_TIMEOUT_MS / 1000 + 30
+    assert LINK_CLAIM_STALE_AFTER < CLAIM_STALE_AFTER
+    stranded = await seed_device(nso_device_name="stranded-link", netbox_device_id=10)
+    pushing = await seed_device(nso_device_name="pushing-intent", netbox_device_id=11)
+    link_claim = await acquire_claim(stranded, "link")
+    intent_claim = await acquire_claim(pushing, "intent_put")
     async with session() as db:
-        await db.execute(sa.delete(DeviceClaim).where(DeviceClaim.device_id == device_id))
+        await db.execute(
+            sa.update(DeviceClaim).values(
+                heartbeat_at=datetime.now(UTC) - timedelta(seconds=LINK_CLAIM_STALE_AFTER + 10)
+            )
+        )
         await db.commit()
+
+    revoked = await revoke_stale_claims()
+    assert [(entry.device_id, entry.purpose) for entry in revoked] == [(stranded, "link")]
+    assert await _claim_rows() == [pushing]
+    await release_claim(intent_claim)
+    assert link_claim is not None

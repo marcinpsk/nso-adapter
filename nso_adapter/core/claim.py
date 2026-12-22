@@ -47,7 +47,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import structlog
-from sqlalchemy import delete, select, text
+from sqlalchemy import and_, delete, or_, select, text
 from sqlalchemy import update as sa_update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -108,6 +108,10 @@ CLAIM_STALE_AFTER = _LIFECYCLE_TOTAL + STALE_SLACK
 # 600s timeout: a heartbeat that stopped would otherwise let the reaper requeue a still
 # running onboarding and run it twice.
 PROVISION_STALE_AFTER = _LIFECYCLE_TOTAL + STALE_SLACK
+
+# A link claim lives one request: its budget, its release bound and a commit, far below this.
+# The reaper clears a stranded one after this cutoff instead of CLAIM_STALE_AFTER; a test pins the margin.
+LINK_CLAIM_STALE_AFTER = 120.0
 
 # How often a waiter re-attempts acquisition. Short enough that the handoff from a
 # releasing holder costs the next waiter almost nothing, long enough not to spin.
@@ -1086,10 +1090,11 @@ async def revoke_stale_claims(
     reissued claim would have no holder, and the worker's live-claim skip would strand the
     requeued job forever. A worker mints a fresh token when it later claims the head.
 
-    The scan is over ``device_claim`` alone, independent of job status and purpose: an
-    ``intent_put`` or ``teardown`` claim has no job by construction, and an apply's claim
-    deliberately outlives its terminal job through the post-apply refresh. A reaper keyed on
-    ``Job.status = 'running'`` cannot see any of them.
+    The scan is over ``device_claim`` alone, independent of job status: an ``intent_put`` or
+    ``teardown`` claim has no job by construction, and an apply's claim deliberately outlives
+    its terminal job through the post-apply refresh. A reaper keyed on
+    ``Job.status = 'running'`` cannot see any of them. A ``link`` claim has no heartbeat and
+    lives one request, so it is stale after the shorter :data:`LINK_CLAIM_STALE_AFTER`.
 
     Each DELETE blocks on any in-flight effectful transaction holding that row, so
     re-disposition can never race a runner that is still committing.
@@ -1097,9 +1102,9 @@ async def revoke_stale_claims(
     *lock_timeout_ms* bounds that wait. A reaper that blocks indefinitely behind a wedged
     holder stops reaping every other device too, and the next tick will retry anyway.
     """
-    cutoff_at = datetime.now(UTC) - timedelta(
-        seconds=cutoff_seconds if cutoff_seconds is not None else CLAIM_STALE_AFTER
-    )
+    cutoff = cutoff_seconds if cutoff_seconds is not None else CLAIM_STALE_AFTER
+    cutoff_at = datetime.now(UTC) - timedelta(seconds=cutoff)
+    link_cutoff_at = datetime.now(UTC) - timedelta(seconds=min(cutoff, LINK_CLAIM_STALE_AFTER))
     revoked: list[RevokedClaim] = []
     async with claim_session(db) as conn:
         await _set_lock_timeout(conn, lock_timeout_ms)
@@ -1108,7 +1113,12 @@ async def revoke_stale_claims(
         rows = (
             await conn.execute(
                 select(DeviceClaim.device_id, DeviceClaim.claim_token, DeviceClaim.job_id, DeviceClaim.purpose)
-                .where(DeviceClaim.heartbeat_at < cutoff_at)
+                .where(
+                    or_(
+                        DeviceClaim.heartbeat_at < cutoff_at,
+                        and_(DeviceClaim.purpose == "link", DeviceClaim.heartbeat_at < link_cutoff_at),
+                    )
+                )
                 .with_for_update()
             )
         ).all()

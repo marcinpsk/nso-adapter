@@ -57,7 +57,7 @@ from nso_adapter.core.link_fence import (
     stored_result,
 )
 from nso_adapter.store import outcome_store
-from nso_adapter.store.db import _violated_constraint, session
+from nso_adapter.store.db import ABSORBED_SPAN_STATEMENT_TIMEOUT_MS, _violated_constraint, session
 from nso_adapter.store.device_settle import create_counter
 from nso_adapter.store.models import (
     Device,
@@ -80,6 +80,10 @@ _PASSES = 3
 LINK_REQUEST_BUDGET_S = 20.0
 #: The server bound of one lock wait inside an effect transaction.
 _LINK_LOCK_TIMEOUT_MS = 3_000
+#: The server bound of every effect statement: a cancelled effect's backend ends within it.
+_EFFECT_STATEMENT_TIMEOUT_MS = ABSORBED_SPAN_STATEMENT_TIMEOUT_MS
+#: The claim release outlasts a cancelled effect that still holds the claim row lock.
+RELEASE_LOCK_TIMEOUT_MS = _EFFECT_STATEMENT_TIMEOUT_MS + 2_000
 #: Retirements wait briefly for a busy device and rely on the plugin's backoff (v2 r4 change 5).
 RETIREMENT_CLAIM_WAIT_S = 1.0
 #: Lock timeout, deadlock and statement timeout: the pass ended with nothing written.
@@ -229,11 +233,17 @@ async def _device_exists(device_id: int) -> bool:
 
 async def _release(claims: list[ClaimRegistration]) -> None:
     for reg in claims:
-        await release_claim(reg, lock_timeout_ms=_LINK_LOCK_TIMEOUT_MS)
+        await release_claim(reg, lock_timeout_ms=RELEASE_LOCK_TIMEOUT_MS)
+
+
+async def _bound_effect(db: AsyncSession) -> None:
+    """Bound every lock wait and every statement of the effect transaction at the server."""
+    await db.execute(text(f"SET LOCAL lock_timeout = '{_LINK_LOCK_TIMEOUT_MS}ms'"))
+    await db.execute(text(f"SET LOCAL statement_timeout = '{_EFFECT_STATEMENT_TIMEOUT_MS}ms'"))
 
 
 async def _begin_effect(db: AsyncSession, claims: list[ClaimRegistration]) -> None:
-    await db.execute(text(f"SET LOCAL lock_timeout = '{_LINK_LOCK_TIMEOUT_MS}ms'"))
+    await _bound_effect(db)
     for reg in claims:
         await lock_claim(db, reg)
 
@@ -392,6 +402,7 @@ async def _bind_effect(
         logger.warning("link.bind_refused", reason=reason, netbox_device_id=request.netbox_device_id)
     else:
         created, winner = await _admit_sync(db, result["device_id"])
+        await _bound_effect(db)  # admission raises the statement bound for its winner lock
         result["sync_job_id"] = created if created is not None else winner
         set_key(link, LinkKey(management_key=request.management_key))
     advance(head, request.seq, request.op, result)

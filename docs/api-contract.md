@@ -900,11 +900,17 @@ and waits for no claim.
 
 **Duration.** One request spends at most **20 s** before its commit: the claim wait (the
 intent-claim wait, 5 s by default, for a bind; about 1 s for a retirement), every pass and
-every lock wait count against this one budget. When the budget runs out before the commit,
-the transaction rolls back, the claims are released and the answer is `409 retry`. Only the
-commit and the claim release follow the budget, and the release waits at most 3 s for its
-claim row lock. So one request takes at most 20 s + 3 s + one commit, and a client timeout
-above that (the plugin's default of 30 s) always receives the adapter's answer.
+every lock wait count against this one budget. Every statement of the transaction is also
+bounded at 4 s by the server, so the backend of a cancelled transaction ends within 4 s
+even when its cancel request is lost. When the budget runs out before the commit, the
+transaction rolls back, the claims are released and the answer is `409 retry`. Only the
+commit and the claim release follow the budget, and the release waits at most 6 s for its
+claim row lock (the 4 s statement bound plus a margin). So one request takes at most
+20 s + 6 s + one commit, which is below the plugin's default client timeout of 30 s.
+
+A link claim that is still stranded after that (the release met an error) is cleared by the
+next reaper tick (every 5 minutes by default) once it is 120 s old, instead of after the
+cutoff of the job claims.
 
 ### `PUT /api/v1/netbox-devices/{id}/link`
 Headers: `X-Link-Seq` (required). Request (every field required, no extra fields):
