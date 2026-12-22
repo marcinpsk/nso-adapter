@@ -37,23 +37,12 @@ case "$mode" in
     else
       scan_status=$?
     fi
-    if python3 - "$scan_output" "$@" <<'PY'
+    if python3 - "$scan_output" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-# PEP 695 syntax OpenGrep cannot parse (kb #1718). Which of these it actually reports depends
-# on the RULESET, not only on the tree: adding nso-vault-payload-unvalidated made it parse
-# timestamps.py, where `def latest_refreshed[RowT: RefreshStamped]` has always been unparsable.
-expected_partial_paths = {
-    "nso_adapter/api/timestamps.py",
-    "nso_adapter/core/failover.py",
-    "nso_adapter/core/refresh_engine.py",
-}
-
 report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-repo_root = Path.cwd().resolve()
-scan_targets = [Path(target).resolve() for target in sys.argv[2:]]
 for finding in report.get("results", []):
     print(
         f"{finding['path']}:{finding['start']['line']}  "
@@ -74,32 +63,13 @@ if rule_errors:
         print(f"  {error.get('type')}: {error.get('message', '')}".rstrip(), file=sys.stderr)
     sys.exit(1)
 
-partial_paths = {error["path"] for error in report.get("errors", []) if _is_partial_parsing(error)}
-new_partial_paths = partial_paths - expected_partial_paths
-scoped_partial_paths = {
-    path
-    for path in expected_partial_paths
-    if any((repo_root / path).resolve().is_relative_to(target) for target in scan_targets)
-}
-resolved_partial_paths = scoped_partial_paths - partial_paths
-if new_partial_paths or resolved_partial_paths:
-    print("OpenGrep partial parsing changed. Inspect kb #1718 and update the pin by hand.", file=sys.stderr)
-    if new_partial_paths:
-        print("New partially analysed files:", file=sys.stderr)
-        for path in sorted(new_partial_paths):
-            print(f"  {path}", file=sys.stderr)
-    if resolved_partial_paths:
-        print("Expected partially analysed files no longer reported:", file=sys.stderr)
-        for path in sorted(resolved_partial_paths):
-            print(f"  {path}", file=sys.stderr)
+# A partially parsed file is code the rules cannot see (kb #1718).
+partial_paths = sorted({error["path"] for error in report.get("errors", []) if _is_partial_parsing(error)})
+if partial_paths:
+    print("OpenGrep only partially analysed these files, so the rules can miss code in them (kb #1718):", file=sys.stderr)
+    for path in partial_paths:
+        print(f"  {path}", file=sys.stderr)
     raise SystemExit(1)
-
-if scoped_partial_paths == expected_partial_paths:
-    print(f"OpenGrep partial-parse pin matches exactly ({len(partial_paths)} files).")
-else:
-    partial_count = len(partial_paths)
-    noun = "file" if partial_count == 1 else "files"
-    print(f"OpenGrep partial-parse pin matches scan scope ({partial_count} {noun}).")
 PY
     then
       report_status=0

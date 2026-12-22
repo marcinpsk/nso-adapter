@@ -11,7 +11,7 @@ scripts/check-review-patterns scan
 ```
 
 Install OpenGrep from its official release, or set `OPENGREP_BIN` to an
-installed executable. The rules and fixtures are tested with OpenGrep 1.30.0.
+installed executable. The rules and fixtures are tested with OpenGrep 2.2.0.
 Install the repository hooks with `pre-commit install --install-hooks`.
 
 The pre-commit hooks scan the adapter package when Python code, the rules, or
@@ -44,7 +44,7 @@ for its configuration names and workflow skip conditions.
 | `nso-authority-reset-value`, `nso-authority-reset-revision`, `nso-authority-reset-rebound-null` | In `cutover.py` `deauthorize_for_cutover`, accept only resolved `sqlalchemy.null()` for `authorized_document` and literal integer `0` for `authorized_revision` and `applied_revision`. String and column-object mapping keys share this check. A local `null()` and Python `None` are rejected. Local definitions and assignments that rebind an imported NULL callable, or the module receiver of a qualified call, are rejected for the tested direct and ORM keyword write forms. |
 | `nso-authority-raw-sql` | Conservatively reject a single Python string literal that contains both `UPDATE` or `INSERT` and a whole-word authority column name. Python implicit string concatenation forms one literal to OpenGrep. The rule deliberately flags mentions in predicates and comments, and does not parse SQL targets. Dynamically assembled SQL and direct database administration remain outside this guard. |
 | `nso-generation-construction`, `nso-generation-construction-producer`, `nso-generation-construction-shadow` | Reject resolved `DeploymentGeneration` construction outside the module-level `generation.py` `_store_generation`, including nested functions, class methods, absolute import and module aliases. Ruff `TID252` bans relative imports in the package, so a relative alias cannot bypass it. |
-| `nso-export-read-outside-the-census` | Reject a read of network-state-export sections (the three client reads, `classify_envelope_family_read`, `_live_family_sections`, `outcome_for`) outside the named census consumers, which admit collection coverage before they use the data (#1833). It matches function names, not modules, so a new function that reuses a census name passes. OpenGrep only partially parses `refresh_engine.py` (kb #1718), so a read added there can pass; the census tests in `tests/core/test_collection_coverage_census.py` still require a declaration for every collection. |
+| `nso-export-read-outside-the-census` | Reject a read of network-state-export sections (the three client reads, `classify_envelope_family_read`, `_live_family_sections`, `outcome_for`) outside the named census consumers, which admit collection coverage before they use the data (#1833). It matches function names, not modules, so a new function that reuses a census name passes. The census tests in `tests/core/test_collection_coverage_census.py` also require a declaration for every collection. |
 | `nso-store-async-engine-factory` | Reject direct `create_async_engine()` calls in the adapter outside `create_store_engine()`. The factory requires `postgresql+asyncpg://` before it creates an engine. |
 | `nso-api-evidence-on-event-loop` | Reject a call to `evidence_envelope`, `evidence_digest`, or a named envelope builder (`_job_out`, `_device_generation_out`, `_device_generation_listing_out`, `_evidence_head_out`, `_evidence_attempt_out`, `_attempt_generation_out`) inside an async function in `nso_adapter/api/`, unless it runs inside a lambda passed to `anyio.to_thread.run_sync(...)` or inside the body of a nested function that the same block later passes to `anyio.to_thread.run_sync`. An eager argument of `run_sync` and a statement between the nested function and `run_sync` run on the event loop and are reported. A lambda nested inside an eager argument is still exempt. It matches function names, so a new envelope builder with another name passes until it is added to the list. |
 | `nso-api-offloaded-builder-called-on-loop` | Reject a direct call, inside an async function in `nso_adapter/api/`, of a nested function that the same function also passes to `anyio.to_thread.run_sync`. The direct call runs the offloaded evidence work on the event loop, before or after the offload. A call inside a lambda passed to `run_sync`, or inside the body of another nested function passed to `run_sync`, runs on the worker and is exempt; an eager argument of `run_sync` and a parameter default of that other function run on the event loop and are reported. A lambda in that default defers the call, unless the default calls the lambda. OpenGrep cannot bind a lambda parameter default, so a call in a lambda default passes. As in `nso-api-evidence-on-event-loop`, a lambda nested inside an eager argument is still exempt. The rule uses the OpenGrep `match:` syntax, because only that syntax can negate a conjunction of `inside` patterns that share a metavariable. A function defined at module level is not covered: `nso-api-evidence-on-event-loop` reports its direct calls. An offload inside a nested block such as `async with` is not matched here, and `nso-api-evidence-on-event-loop` does not exempt that body either. |
@@ -149,10 +149,9 @@ parameter. The AST regression in `test_importer_failure_sinks.py` is the
 complete guard: it rejects aliases and permits the input only in type checks,
 the exact enum-kind lookup, and numeric HTTP status access.
 
-OpenGrep 1.30.0 partially parses the adapter's PEP 695 type aliases and generic
-functions. It reports each skipped line during a scan and analyzes the rest of
-those files. Keep this limitation visible until the installed parser supports
-the syntax.
+A scan fails when OpenGrep parses a file only partially (kb #1718), because the
+rules cannot see the skipped code. OpenGrep 2.2.0 parses the whole package,
+including its PEP 695 type aliases and generic functions.
 
 No finite ruleset catches every review finding. Add an annotated defect and a
 valid nearby shape before adding a rule. First confirm that the defect is
