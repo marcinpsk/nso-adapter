@@ -14,7 +14,7 @@
 
 COMPOSE     = docker compose -f docker-compose.dev.yml
 SERVICE     = nso-adapter
-PYTHON      = uv run --native-tls --
+PYTHON      = uv run --system-certs --
 PYTEST_WORKERS ?= 8
 
 .PHONY: dev up down build rebuild restart logs shell ps \

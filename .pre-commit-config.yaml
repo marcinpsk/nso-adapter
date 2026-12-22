@@ -34,7 +34,7 @@ repos:
       # file selection and execution behavior without its separate version pin.
       - id: zizmor
         name: zizmor (GitHub configuration audit)
-        entry: uv run --locked --native-tls -- zizmor
+        entry: uv run --locked --system-certs -- zizmor
         language: system
         types: [yaml]
         files: '(?:\.github/(?:workflows/.*|dependabot\.ya?ml)|action\.ya?ml)$'
@@ -97,7 +97,7 @@ repos:
         files: ^(\.opengrep/|scripts/check-review-patterns$)
       - id: outcome-exception-alias-guard
         name: outcome exception alias guard (AST)
-        entry: uv run --locked --native-tls -- pytest -q -n 8 --no-cov tests/core/test_importer_failure_sinks.py::test_importer_never_logs_raw_exception_text tests/core/test_importer_failure_sinks.py::test_guarded_modules_never_log_raw_exception_text
+        entry: uv run --locked --system-certs -- pytest -q -n 8 --no-cov tests/core/test_importer_failure_sinks.py::test_importer_never_logs_raw_exception_text tests/core/test_importer_failure_sinks.py::test_guarded_modules_never_log_raw_exception_text
         language: system
         pass_filenames: false
         files: ^(nso_adapter/.*\.py|tests/(core/test_importer_failure_sinks|_ast_scanner_support)\.py|\.pre-commit-config\.yaml)$
@@ -116,7 +116,7 @@ repos:
       - id: mypy-gate
         name: mypy (new type errors only)
         # --locked: refuse a stale uv.lock instead of silently rewriting it (CI syncs --locked).
-        entry: uv run --locked --native-tls -- scripts/mypy-gate.sh
+        entry: uv run --locked --system-certs -- scripts/mypy-gate.sh
         language: system
         pass_filenames: false
         stages: [pre-push]

@@ -25,7 +25,7 @@ find_tool() {
   if [[ -n "$override" ]]; then echo "$override"; return; fi
   if command -v "$name" >/dev/null 2>&1; then command -v "$name"; return; fi
   if [[ -x "$repo_root/.venv/bin/$name" ]]; then echo "$repo_root/.venv/bin/$name"; return; fi
-  echo "error: $name not found. Install the dev group (uv sync --native-tls --group dev)," >&2
+  echo "error: $name not found. Install the dev group (uv sync --system-certs --group dev)," >&2
   echo "       or set $variable=/path/to/$name." >&2
   exit 1
 }
