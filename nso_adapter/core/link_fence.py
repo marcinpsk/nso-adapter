@@ -87,18 +87,28 @@ async def lock_netbox_link(db: AsyncSession, netbox_device_id: int) -> NetboxLin
     return link
 
 
-def judge(seq: int, op: LinkOp, primary: LinkHead | NetboxLink, *fences: LinkHead | NetboxLink) -> Verdict:
-    """Decide one operation against the fences it consults; replay is detected on *primary*."""
-    if primary.link_seq == seq and (primary.last_op_kind, primary.last_op_id) == (op.kind.value, op.id):
+def judge(
+    seq: int, op: LinkOp, primary: LinkHead | NetboxLink | None, *fences: LinkHead | NetboxLink | None
+) -> Verdict:
+    """Decide one operation against the fences it consults; replay is detected on *primary*.
+
+    A missing fence row reads as sequence 0 with no operation, so the verdict of a lock-free
+    read stays true: fences only increase and a stored answer never changes for its sequence.
+    """
+    if (
+        primary is not None
+        and primary.link_seq == seq
+        and (primary.last_op_kind, primary.last_op_id) == (op.kind.value, op.id)
+    ):
         return Verdict.REPLAY
-    if any(seq <= fence.link_seq for fence in (primary, *fences)):
+    if any(fence is not None and seq <= fence.link_seq for fence in (primary, *fences)):
         return Verdict.STALE
     return Verdict.ADMIT
 
 
-def admitted_seq(*fences: LinkHead | NetboxLink) -> int:
+def admitted_seq(*fences: LinkHead | NetboxLink | None) -> int:
     """Return the highest sequence the consulted fences hold: what a stale request is told."""
-    return max(fence.link_seq for fence in fences)
+    return max((fence.link_seq for fence in fences if fence is not None), default=0)
 
 
 def stored_result(fence: LinkHead | NetboxLink) -> dict[str, Any]:

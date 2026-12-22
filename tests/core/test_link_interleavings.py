@@ -36,8 +36,8 @@ from tests.conftest import VALID_TOKEN, seed_device, session
 AUTH = {"Authorization": f"Bearer {VALID_TOKEN}"}
 
 
-async def _wait_for_lock_wait(engine, timeout: float = 30.0) -> None:
-    """Return once some backend of this database waits on a lock: the interleave is proven."""
+async def _wait_for_lock_wait(engine, timeout: float = 30.0, count: int = 1) -> None:
+    """Return once *count* backends of this database wait on a lock: the interleave is proven."""
     deadline = time.monotonic() + timeout
     async with engine.connect() as probe:
         while time.monotonic() < deadline:
@@ -47,7 +47,7 @@ async def _wait_for_lock_wait(engine, timeout: float = 30.0) -> None:
                     "WHERE datname = current_database() AND wait_event_type = 'Lock'"
                 )
             )
-            if waiting:
+            if waiting >= count:
                 return
             await asyncio.sleep(0.05)
     raise AssertionError("no backend reached the expected lock wait")

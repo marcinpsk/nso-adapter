@@ -15,7 +15,9 @@ Transaction rules (v2 r3 change 12): device execution claims first, in ascending
 with a bounded wait; then ``link_head``, ``netbox_link``, the family fences, the device rows,
 scope, settings and addresses, and job admission last. The claims are released inside the
 effect transaction. A pass whose targets moved outside the held claims rolls back, releases
-every claim and starts again.
+every claim and starts again. A replay or a stale request is answered from a lock-free read
+before any claim, and one request never spends more than ``LINK_REQUEST_BUDGET_S`` before
+its commit.
 """
 
 from __future__ import annotations
@@ -63,20 +65,25 @@ from nso_adapter.store.models import (
     DeviceFailover,
     DeviceSettings,
     JobType,
+    LinkHead,
     LinkOperation,
     ManagedScope,
     MappingStatus,
+    NetboxLink,
 )
 
 logger = structlog.get_logger(__name__)
 
 #: How often one request re-resolves its targets before it answers ``retry``.
 _PASSES = 3
-#: The server lock bound of one effect transaction, well below the plugin's request timeout.
+#: The whole time one request may spend before its commit; the plugin's client timeout must exceed it.
+LINK_REQUEST_BUDGET_S = 20.0
+#: The server bound of one lock wait inside an effect transaction.
 _LINK_LOCK_TIMEOUT_MS = 3_000
 #: Retirements wait briefly for a busy device and rely on the plugin's backoff (v2 r4 change 5).
 RETIREMENT_CLAIM_WAIT_S = 1.0
-_LOCK_NOT_AVAILABLE = "55P03"
+#: Lock timeout, deadlock and statement timeout: the pass ended with nothing written.
+_TRANSIENT_SQLSTATES = frozenset({"55P03", "40P01", "57014"})
 _IDENTITY_CONSTRAINT = "uq_device_nso_identity"
 
 
@@ -142,6 +149,10 @@ class _Restart(Exception):
     """End this pass with nothing written and start again from discovery."""
 
 
+class _Gone(Exception):
+    """A device to claim was deleted after discovery; discover again."""
+
+
 @dataclass(frozen=True)
 class _Targets:
     owner_id: int | None
@@ -197,6 +208,8 @@ async def _acquire_claims(device_ids: frozenset[int], deadline: float) -> list[C
                 if reg is not None:
                     held.append(reg)
                     break
+                if not await _device_exists(device_id):
+                    raise _Gone
                 if time.monotonic() >= deadline:
                     logger.warning("link.claim_timeout", device_id=device_id)
                     raise LinkBusy(f"device {device_id} is claimed by another operation")
@@ -205,6 +218,13 @@ async def _acquire_claims(device_ids: frozenset[int], deadline: float) -> list[C
         await _release(held)
         raise
     return held
+
+
+async def _device_exists(device_id: int) -> bool:
+    async with session() as db:
+        found = await db.scalar(select(Device.id).where(Device.id == device_id))
+        await db.rollback()
+    return found is not None
 
 
 async def _release(claims: list[ClaimRegistration]) -> None:
@@ -233,31 +253,80 @@ async def _lock_devices(db: AsyncSession, device_ids: frozenset[int]) -> None:
     await db.execute(select(Device.id).where(Device.id.in_(device_ids)).order_by(Device.id).with_for_update())
 
 
-async def _run_passes(effect, discover, wait_s: float) -> Any:
-    """Run discovery, claims and the effect transaction until a pass completes."""
-    deadline = time.monotonic() + wait_s
+async def _early_answer(seq: int, op: LinkOp, management_key: int | None, netbox_device_id: int) -> Any:
+    """Answer a replay or a stale request from a lock-free read, before any claim; None admits.
+
+    Replay is detected on the management row's fence when the operation names one, else on N's.
+    """
+    async with session() as db:
+        link = await db.get(NetboxLink, netbox_device_id)
+        head = await db.get(LinkHead, management_key) if management_key is not None else None
+        primary = head if management_key is not None else link
+        verdict = judge(seq, op, primary, link)
+        answer: Any = None
+        if verdict is Verdict.REPLAY and primary is not None:
+            answer = stored_result(primary)
+        elif verdict is Verdict.STALE:
+            answer = Stale(admitted_seq(head, link))
+        await db.rollback()
+    return answer
+
+
+async def _run_passes(effect, discover, claim_wait_s: float) -> Any:
+    """Run discovery, claims and the effect transaction until a pass completes, within one budget.
+
+    The effect runs up to its commit under the request budget; a cancellation there is provably
+    not committed. The commit and the claim releases run outside it.
+    """
+    deadline = time.monotonic() + LINK_REQUEST_BUDGET_S
+    claim_deadline = min(deadline, time.monotonic() + claim_wait_s)
     for _ in range(_PASSES):
         async with session() as db:
             planned = await discover(db)
             await db.rollback()
-        claims = await _acquire_claims(planned.claim_ids, deadline)
+        try:
+            claims = await _acquire_claims(planned.claim_ids, claim_deadline)
+        except _Gone:
+            logger.info("link.pass_restarted", reason="device_gone")
+            continue
         claims_open = True
         try:
             async with session() as db:
-                try:
-                    outcome, claims_open = await effect(db, claims)
-                    return outcome
-                except (_Restart, ClaimLostError):
-                    await db.rollback()
-                except DBAPIError as exc:
-                    await db.rollback()
-                    if getattr(exc.orig, "sqlstate", None) != _LOCK_NOT_AVAILABLE:
-                        raise
+                decided = await _effect_within(db, effect, claims, deadline)
+                if decided is not None:
+                    answer, write = decided
+                    if write:
+                        await db.commit()
+                        claims_open = False
+                        logger.info("link.committed", outcome=answer["outcome"])
+                    else:
+                        await db.rollback()
+                    return answer
         finally:
             if claims_open:
                 await _release(claims)
         logger.info("link.pass_restarted")
     raise LinkRetry("the link targets kept changing")
+
+
+async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistration], deadline: float) -> Any:
+    """Return ``(answer, write)``, or None when the pass must restart with nothing written."""
+    budget_spent = False
+    try:
+        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            return await effect(db, claims)
+    except TimeoutError:
+        budget_spent = True
+    except (_Restart, ClaimLostError):
+        await db.rollback()
+    except DBAPIError as exc:
+        await db.rollback()
+        if getattr(exc.orig, "sqlstate", None) not in _TRANSIENT_SQLSTATES:
+            raise
+    if budget_spent:
+        logger.warning("link.budget_exhausted", budget_s=LINK_REQUEST_BUDGET_S)
+        raise LinkRetry("the link request used its whole budget")
+    return None
 
 
 # ── bind ─────────────────────────────────────────────────────────────────────
@@ -275,6 +344,9 @@ async def bind(request: BindRequest) -> dict[str, Any] | Stale:
         AdmissionExhausted: the sync could not be admitted.
 
     """
+    early = await _early_answer(request.seq, request.op, request.management_key, request.netbox_device_id)
+    if early is not None:
+        return early
 
     async def discover(db: AsyncSession) -> _Targets:
         return await _targets(db, request.netbox_device_id, request.nso_instance, request.nso_device_name)
@@ -296,8 +368,7 @@ async def _bind_effect(
         answer: dict[str, Any] | Stale = (
             stored_result(head) if verdict is Verdict.REPLAY else Stale(admitted_seq(head, link))
         )
-        await db.rollback()
-        return answer, True
+        return answer, False
 
     claimed = frozenset(reg.device_id for reg in claims if reg.device_id is not None)
     await _lock_devices(db, claimed)
@@ -324,9 +395,7 @@ async def _bind_effect(
     advance(head, request.seq, request.op, result)
     advance(link, request.seq, request.op, result)
     await _drop_claims(db, claims)
-    await db.commit()
-    logger.info("link.bound", outcome=result["outcome"], netbox_device_id=request.netbox_device_id)
-    return result, False
+    return result, True
 
 
 class _ActiveOobConflict(Exception):
@@ -455,6 +524,9 @@ async def retire(request: RetireRequest) -> dict[str, Any] | Stale:
         LinkRetry: the owner kept moving, or a lock wait timed out.
 
     """
+    early = await _early_answer(request.seq, request.op, request.management_key, request.netbox_device_id)
+    if early is not None:
+        return early
 
     async def discover(db: AsyncSession) -> _Targets:
         return await _owner_targets(db, request.netbox_device_id)
@@ -480,8 +552,7 @@ async def _retire_effect(
         answer: dict[str, Any] | Stale = (
             stored_result(primary) if verdict is Verdict.REPLAY else Stale(admitted_seq(*consulted))
         )
-        await db.rollback()
-        return answer, True
+        return answer, False
 
     claimed = frozenset(reg.device_id for reg in claims if reg.device_id is not None)
     await db.execute(select(Device.id).where(Device.id.in_(claimed)).order_by(Device.id).with_for_update())
@@ -501,6 +572,4 @@ async def _retire_effect(
     if head is not None:
         advance(head, request.seq, request.op, result)
     await _drop_claims(db, claims)
-    await db.commit()
-    logger.info("link.retired", outcome=result["outcome"], netbox_device_id=request.netbox_device_id)
-    return result, False
+    return result, True

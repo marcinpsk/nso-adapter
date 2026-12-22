@@ -482,7 +482,8 @@ async def _link_existing_under_claim(
     Every path that gives the claim back leaves *reg* unregistered.
 
     The NetBox device's fence is locked between the claim and the device row. A refused
-    mapping leaves it as it was; a replay of an admitted attempt does not write it again.
+    mapping leaves it as it was. A replay of an admitted attempt does not write it again and
+    maps nothing: it only confirms a device already linked to N.
     """
     await lock_claim(db, acquired)  # claim -> netbox_link -> devices, per §3.9 and #1930
     link = await _admit_provision_fence(db, netbox_device_id, fence)
@@ -514,6 +515,11 @@ async def _link_existing_under_claim(
             requested_netbox_device_id=netbox_device_id,
         )
         raise DeviceIdentityRefused(_ONBOARDED_ELSEWHERE, reason="onboarded_elsewhere")
+    if link is None:
+        # A replay maps only a device already linked to N; its first mapping is gone.
+        await db.rollback()
+        logger.warning("device.provision_replay_refused", netbox_device_id=netbox_device_id, link_seq=fence.link_seq)
+        raise ProvisionLinkStale(_PROVISION_LINK_STALE)
     dup_nb = await db.scalar(
         select(Device.id).where(Device.netbox_device_id == netbox_device_id, Device.id != device_id)
     )
@@ -523,8 +529,7 @@ async def _link_existing_under_claim(
 
     existing.netbox_device_id = netbox_device_id
     existing.mapping_status = MappingStatus.mapped
-    if link is not None:
-        _settle_provision_fence(link, fence, device_id)
+    _settle_provision_fence(link, fence, device_id)
     conflict = await _commit_adoption_or_conflict(db, netbox_device_id)
     if conflict is not None:
         raise conflict

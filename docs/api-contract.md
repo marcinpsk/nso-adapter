@@ -245,8 +245,8 @@ Admission runs in this order, under the device's projection lock:
 
 The header is **required** (domain `0 … 2^63-1`); an absent or out-of-domain header is a
 **422** at request validation. A device that no link has changed yet holds `0`. The
-adapter's own candidate ingestion (Apply and preflight with candidate bodies) runs under
-the control state it reads at ingestion.
+preflight with candidate bodies ingests them in a private snapshot that never commits and
+uses that snapshot's own value.
 
 ### Call directions
 
@@ -888,9 +888,22 @@ of the devices it may write, in ascending device id, with a bounded wait (the in
 wait for a bind, about one second for a retirement); then `LinkHead[M]`, `NetboxLink[N]`, the
 family read fences, the device rows, scope, settings and addresses, and the sync admission
 last. The claims are released inside that transaction. A pass whose targets moved outside
-the held claims rolls back, releases every claim and starts again; after three passes the
-answer is `retry`. A device a sync, failover tick, provision or teardown holds answers
-`device_busy`. Both are transient and write nothing.
+the held claims, whose device was deleted before its claim, or whose transaction met a lock
+timeout, a deadlock or a statement timeout rolls back, releases every claim and starts again;
+after three passes the answer is `retry`. A device a sync, failover tick, provision or
+teardown holds answers `device_busy`. Both are transient and write nothing.
+
+**Replay and stale first.** Before any claim, a lock-free read of the consulted fences
+answers a replay (the stored answer) or a stale request (`link_stale`). Fences only increase
+and a stored answer never changes for its sequence, so that answer holds; it writes nothing
+and waits for no claim.
+
+**Duration.** One request spends at most **20 s** before its commit: the claim wait (the
+intent-claim wait, 5 s by default, for a bind; about 1 s for a retirement), every pass and
+every lock wait count against this one budget. When the budget runs out before the commit,
+the transaction rolls back, the claims are released and the answer is `409 retry`. Only the
+commit and the claim releases follow the budget, so a client timeout above 20 s plus one
+commit (the plugin's default of 30 s) always receives the adapter's answer.
 
 ### `PUT /api/v1/netbox-devices/{id}/link`
 Headers: `X-Link-Seq` (required). Request (every field required, no extra fields):

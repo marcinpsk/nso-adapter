@@ -1,0 +1,372 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (C) 2026 Marcin Zieba <marcinpsk@gmail.com>
+"""The link under real contention (#1930): transient database refusals, the request budget, and races.
+
+Every case holds real transactions on separate connections and proves the interleave by an
+observed lock wait before it releases the other side.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+
+import pytest
+import sqlalchemy as sa
+from sqlalchemy.ext.asyncio import async_sessionmaker
+
+from nso_adapter.store.models import Device, DeviceClaim, ManagedScope
+from tests.api.test_netbox_links import (
+    delete_link,
+    device_row,
+    fences,
+    link_body,
+    link_key,
+    mkey,
+    owner_of,
+    put_link,
+    retire_body,
+    scope_of,
+)
+from tests.conftest import VALID_TOKEN, seed_device, session
+from tests.core.test_link_interleavings import _provision_map, _wait_for_lock_wait
+
+AUTH = {"Authorization": f"Bearer {VALID_TOKEN}"}
+
+
+def _intent_headers(push_seq: int, control_seq: int) -> dict[str, str]:
+    return {**AUTH, "X-Push-Seq": str(push_seq), "X-Link-Control-Seq": str(control_seq)}
+
+
+async def _claim_rows() -> list[int]:
+    async with session() as db:
+        return list((await db.scalars(sa.select(DeviceClaim.device_id))).all())
+
+
+# ── item 1: deadlock and statement timeout restart the pass ─────────────────
+
+
+async def test_a_deadlock_against_a_claimless_refresh_restarts_the_bind(adapter_client_with_nso, rival_engine):
+    """A refresh holds KEY SHARE on the device and asks for a family fence the bind holds."""
+    from nso_adapter.store.outcome_store import _FAMILY_ORDINAL
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "deadlock"))).json()["device_id"]
+    ordinal = next(iter(_FAMILY_ORDINAL.values()))
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as refresh:
+        # The bind must be the side PostgreSQL aborts, so only it runs the deadlock check.
+        await refresh.execute(sa.text("SET deadlock_timeout = '30s'"))
+        await refresh.execute(sa.text("SELECT id FROM devices WHERE id = :id FOR KEY SHARE"), {"id": device_id})
+        bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "deadlock", attributes=("mtu",))))
+        await _wait_for_lock_wait(rival_engine)
+        await refresh.execute(
+            sa.text("SELECT pg_advisory_xact_lock(:device_id, :ordinal)"), {"device_id": device_id, "ordinal": ordinal}
+        )
+        await refresh.commit()
+
+    resp = await asyncio.wait_for(bind, timeout=30)
+    assert resp.status_code == 200, resp.text
+    assert await scope_of(device_id) == ["mtu"]
+    assert await _claim_rows() == []
+
+
+async def test_a_statement_timeout_answers_retry(adapter_client_with_nso, rival_engine, monkeypatch):
+    import nso_adapter.core.link as link
+    import nso_adapter.store.db as store_db
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "statement-timeout"))).json()["device_id"]
+    monkeypatch.setattr(link, "_LINK_LOCK_TIMEOUT_MS", 10_000)
+    monkeypatch.setattr(store_db, "ABSORBED_SPAN_LOCK_TIMEOUT_MS", 10_000)
+    monkeypatch.setattr(store_db, "ABSORBED_SPAN_STATEMENT_TIMEOUT_MS", 300)
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as holder:
+        # NO KEY UPDATE leaves the claim insert's key-share check free and stalls only the bind's row lock.
+        await holder.execute(sa.text("SELECT id FROM devices WHERE id = :id FOR NO KEY UPDATE"), {"id": device_id})
+        resp = await put_link(client, 10, 6, link_body(1, "statement-timeout", attributes=("mtu",)))
+        await holder.rollback()
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert await scope_of(device_id) == ["description"]
+    assert await fences(1, 10) == (5, 5)
+
+
+# ── item 2: a replay or a stale request needs no claim ──────────────────────
+
+
+async def test_a_replay_and_a_stale_bind_answer_at_once_while_the_device_is_claimed(
+    adapter_client_with_nso, monkeypatch
+):
+    import nso_adapter.core.link as link
+    from nso_adapter.config import get_config
+    from nso_adapter.core.claim import acquire_claim, release_claim
+
+    client = adapter_client_with_nso
+    first = await put_link(client, 10, 5, link_body(1, "claimed-replay"))
+    device_id = first.json()["device_id"]
+    claim_attempts = 0
+    real_acquire = link._acquire_claims
+
+    async def counted(device_ids, deadline):
+        nonlocal claim_attempts
+        claim_attempts += 1
+        return await real_acquire(device_ids, deadline)
+
+    monkeypatch.setattr(link, "_acquire_claims", counted)
+    get_config().intent_claim_wait_seconds = 3.0
+    sync = await acquire_claim(device_id, "job")
+    try:
+        started = time.monotonic()
+        replay = await put_link(client, 10, 5, link_body(1, "claimed-replay"))
+        stale = await put_link(client, 10, 4, link_body(1, "claimed-replay"))
+        elapsed = time.monotonic() - started
+    finally:
+        await release_claim(sync)
+    assert (replay.status_code, replay.json()) == (200, first.json())
+    assert stale.json()["error"]["detail"] == {"reason": "link_stale", "admitted_link_seq": 5}
+    assert elapsed < 2.0
+    assert claim_attempts == 0
+
+
+async def test_a_retirement_replay_answers_at_once_while_the_device_is_claimed(adapter_client_with_nso, monkeypatch):
+    import nso_adapter.core.link as link
+    from nso_adapter.core.claim import acquire_claim, release_claim
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(2, "claimed-retire"))).json()["device_id"]
+    superseded = await delete_link(client, 10, 6, retire_body(31, 1, mkey(1)))
+    assert superseded.json()["outcome"] == "superseded"
+    monkeypatch.setattr(link, "RETIREMENT_CLAIM_WAIT_S", 3.0)
+    sync = await acquire_claim(device_id, "job")
+    try:
+        started = time.monotonic()
+        replay = await delete_link(client, 10, 6, retire_body(31, 1, mkey(1)))
+        elapsed = time.monotonic() - started
+    finally:
+        await release_claim(sync)
+    assert (replay.status_code, replay.json()) == (200, superseded.json())
+    assert elapsed < 2.0
+
+
+# ── item 3: a vanished device restarts discovery ────────────────────────────
+
+
+async def test_a_device_offboarded_after_discovery_restarts_the_bind(adapter_client_with_nso, monkeypatch):
+    import nso_adapter.core.link as link
+    from nso_adapter.config import get_config
+
+    device_id = await seed_device(nso_device_name="vanishing", netbox_device_id=10)
+    real_targets = link._targets
+    retired: list[dict] = []
+
+    async def discovery_then_retirement(db, *args):
+        found = await real_targets(db, *args)
+        if not retired:
+            request = link.RetireRequest(10, 6, 31, None, frozenset({None}))
+            retired.append(await link.retire(request))
+        return found
+
+    monkeypatch.setattr(link, "_targets", discovery_then_retirement)
+    get_config().intent_claim_wait_seconds = 2.0
+    started = time.monotonic()
+    resp = await put_link(adapter_client_with_nso, 10, 7, link_body(1, "vanishing"))
+    elapsed = time.monotonic() - started
+
+    assert retired[0]["outcome"] == "retired"
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["created"] is True
+    assert resp.json()["device_id"] != device_id
+    assert elapsed < 1.5
+
+
+# ── item 4: a provision replay maps only a device already linked to N ───────
+
+
+async def test_a_provision_replay_never_adopts_an_unlinked_leftover(adapter_client_with_nso):
+    from nso_adapter.core.claim import release_claim
+    from nso_adapter.core.onboarding import ProvisionLinkStale
+
+    attempt = uuid.uuid4()
+    device_id, reg = await _provision_map(10, "replay-leftover", 7, attempt)
+    await release_claim(reg)
+    cleanup = await adapter_client_with_nso.delete(f"/api/v1/devices/{device_id}", headers=AUTH)
+    assert cleanup.status_code == 204
+    leftover = await seed_device(nso_device_name="replay-leftover", netbox_device_id=None, attributes=[])
+
+    with pytest.raises(ProvisionLinkStale):
+        await _provision_map(10, "replay-leftover", 7, attempt)
+    assert (await device_row(leftover)).netbox_device_id is None
+    assert await _claim_rows() == []
+
+
+# ── item 8: races on one NetBox device ──────────────────────────────────────
+
+
+async def _first_then_second(rival_engine, netbox_device_id: int, first, second):
+    """Run *first* until it waits on N's fence, start *second* behind it, then let both finish."""
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as holder:
+        await holder.execute(
+            sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = :n FOR UPDATE"), {"n": netbox_device_id}
+        )
+        first_task = asyncio.create_task(first)
+        await _wait_for_lock_wait(rival_engine)
+        second_task = asyncio.create_task(second)
+        await asyncio.sleep(0.3)
+        assert not first_task.done() and not second_task.done()
+        await holder.rollback()
+    return await asyncio.wait_for(first_task, timeout=30), await asyncio.wait_for(second_task, timeout=30)
+
+
+async def test_a_bind_then_a_retirement_of_one_netbox_device(adapter_client_with_nso, rival_engine, monkeypatch):
+    import nso_adapter.core.link as link
+
+    monkeypatch.setattr(link, "RETIREMENT_CLAIM_WAIT_S", 10.0)
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "bind-retire"))).json()["device_id"]
+    bound, retired = await _first_then_second(
+        rival_engine,
+        10,
+        put_link(client, 10, 6, link_body(1, "bind-retire", attributes=("mtu",))),
+        delete_link(client, 10, 7, retire_body(31, 1, mkey(1))),
+    )
+    assert bound.status_code == 200, bound.text
+    assert retired.json() == {"outcome": "retired", "device_id": device_id, "link_seq": 7}
+    assert await device_row(device_id) is None
+    assert await fences(1, 10) == (7, 7)
+
+
+async def test_a_retirement_then_a_delayed_bind_of_one_netbox_device(
+    adapter_client_with_nso, rival_engine, monkeypatch
+):
+    import nso_adapter.core.link as link
+
+    monkeypatch.setattr(link, "RETIREMENT_CLAIM_WAIT_S", 10.0)
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "retire-bind"))).json()["device_id"]
+    retired, bound = await _first_then_second(
+        rival_engine,
+        10,
+        delete_link(client, 10, 7, retire_body(31, 1, mkey(1))),
+        put_link(client, 10, 6, link_body(1, "retire-bind", attributes=("mtu",))),
+    )
+    assert retired.json()["outcome"] == "retired"
+    assert bound.json()["error"]["detail"] == {"reason": "link_stale", "admitted_link_seq": 7}
+    assert await device_row(device_id) is None
+    assert await owner_of(10) is None
+
+
+@pytest.mark.parametrize("older_first", [True, False], ids=["older-first", "newer-first"])
+async def test_two_binds_of_one_netbox_device_from_two_rows(adapter_client_with_nso, rival_engine, older_first):
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "two-rows"))).json()["device_id"]
+    older = put_link(client, 10, 6, link_body(1, "two-rows", attributes=("mtu",)))
+    newer = put_link(client, 10, 7, link_body(2, "two-rows", attributes=("description", "enabled")))
+    if older_first:
+        older_resp, newer_resp = await _first_then_second(rival_engine, 10, older, newer)
+        assert older_resp.status_code == 200, older_resp.text
+    else:
+        newer_resp, older_resp = await _first_then_second(rival_engine, 10, newer, older)
+        assert older_resp.json()["error"]["detail"] == {"reason": "link_stale", "admitted_link_seq": 7}
+    assert newer_resp.json()["device_id"] == device_id
+    assert await scope_of(device_id) == ["description", "enabled"]
+    assert await link_key(10) == (2, None)
+    assert await fences(2, 10) == (7, 7)
+
+
+async def test_an_intent_admitted_before_a_bind_commits_is_accepted(adapter_client_with_nso, rival_engine):
+    """A key-share holder stalls the bind at the device row; the intent takes its document lock first."""
+    client = adapter_client_with_nso
+    linked = (await put_link(client, 10, 5, link_body(1, "intent-first"))).json()
+    device_id, control = linked["device_id"], linked["control_link_seq"]
+    url = f"/api/v1/devices/{device_id}/vlan-intent"
+    body = {"vlans": [{"vlan_id": 10, "name": "ten"}]}
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as holder:
+        await holder.execute(sa.text("SELECT id FROM devices WHERE id = :id FOR KEY SHARE"), {"id": device_id})
+        bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "intent-first", attributes=("mtu",))))
+        await _wait_for_lock_wait(rival_engine)
+        intent = await client.put(url, json=body, headers=_intent_headers(7, control))
+        assert intent.status_code == 200, intent.text
+        await holder.rollback()
+    new_control = (await asyncio.wait_for(bind, timeout=30)).json()["control_link_seq"]
+    assert new_control == 6
+    late = await client.put(url, json=body, headers=_intent_headers(8, control))
+    assert late.json()["error"]["code"] == "link_not_ready"
+
+
+async def test_an_intent_behind_a_bind_that_changes_control_is_refused(adapter_client_with_nso, rival_engine):
+    """The bind holds the device row while it waits on a scope row; the intent queues behind it."""
+    client = adapter_client_with_nso
+    linked = (await put_link(client, 10, 5, link_body(1, "bind-first"))).json()
+    device_id, control = linked["device_id"], linked["control_link_seq"]
+    url = f"/api/v1/devices/{device_id}/vlan-intent"
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as holder:
+        await holder.execute(sa.select(ManagedScope).where(ManagedScope.device_id == device_id).with_for_update())
+        bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "bind-first", attributes=("mtu",))))
+        await _wait_for_lock_wait(rival_engine)
+        intent = asyncio.create_task(
+            client.put(url, json={"vlans": [{"vlan_id": 10, "name": "ten"}]}, headers=_intent_headers(7, control))
+        )
+        await _wait_for_lock_wait(rival_engine, count=2)
+        await holder.rollback()
+    assert (await asyncio.wait_for(bind, timeout=30)).json()["control_link_seq"] == 6
+    refused = await asyncio.wait_for(intent, timeout=30)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["error"] == {
+        "code": "link_not_ready",
+        "message": refused.json()["error"]["message"],
+        "detail": {"control_link_seq": 6},
+    }
+
+
+async def test_7_a_refused_first_bind_makes_a_pending_orphan_retirement_stale(adapter_client_with_nso):
+    client = adapter_client_with_nso
+    orphan = await seed_device(nso_device_name="orphan-seven", netbox_device_id=10)
+    await seed_device(nso_device_name="claimed-seven", netbox_device_id=99)
+    pending_orphan_retirement = retire_body(32, None, None)  # written at S=6, delivered late
+
+    refused = await put_link(client, 10, 7, link_body(1, "claimed-seven", expected=None))
+    assert refused.json()["error"]["detail"] == {"reason": "identity_claimed"}
+    assert await fences(1, 10) == (7, 7)
+    assert await link_key(10) == (None, None)
+
+    late = await delete_link(client, 10, 6, pending_orphan_retirement)
+    assert late.json()["error"]["detail"] == {"reason": "link_stale", "admitted_link_seq": 7}
+    assert (await device_row(orphan)).netbox_device_id == 10
+
+
+# ── item 9: one request never outlasts the link budget ──────────────────────
+
+
+@pytest.mark.parametrize("operation", ["bind", "retire"])
+async def test_one_request_never_outlasts_the_link_budget(
+    adapter_client_with_nso, rival_engine, monkeypatch, operation
+):
+    import nso_adapter.core.link as link
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "budget"))).json()["device_id"]
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    monkeypatch.setattr(link, "_LINK_LOCK_TIMEOUT_MS", 10_000)
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as holder:
+        await holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
+        started = time.monotonic()
+        if operation == "bind":
+            resp = await put_link(client, 10, 6, link_body(1, "budget", attributes=("mtu",)))
+        else:
+            resp = await delete_link(client, 10, 6, retire_body(31, 1, mkey(1)))
+        elapsed = time.monotonic() - started
+        await holder.rollback()
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert elapsed < 3.0
+    assert await _claim_rows() == []
+    assert await fences(1, 10) == (5, 5)
+    assert await scope_of(device_id) == ["description"]
+    async with session() as db:
+        assert await db.get(Device, device_id) is not None
