@@ -3170,8 +3170,9 @@ class RefreshOutcomePointer(Base):
         Integer, ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True
     )
     family: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Indexed: every deleted refresh outcome checks this key, and offboard deletes a whole history.
     attempt_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("refresh_outcome.id", ondelete="CASCADE"), nullable=False
+        Integer, ForeignKey("refresh_outcome.id", ondelete="CASCADE"), nullable=False, index=True
     )
     # Revision of the last authoritative mirror-body publication. Kept/error
     # attempts advance attempt_id but deliberately preserve this value.

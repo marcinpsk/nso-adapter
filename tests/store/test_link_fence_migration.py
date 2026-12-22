@@ -112,6 +112,9 @@ def test_the_migration_downgrades_and_upgrades(pg_provisioner):
             insp = sa.inspect(engine)
             assert not {"link_head", "netbox_link"} & set(insp.get_table_names())
             assert "control_link_seq" not in {column["name"] for column in insp.get_columns("devices")}
+            assert "ix_refresh_outcome_pointer_attempt_id" not in {
+                index["name"] for index in insp.get_indexes("refresh_outcome_pointer")
+            }
         alembic(url, "upgrade", _REVISION)
 
 
@@ -137,3 +140,11 @@ def test_a_fence_table_is_never_truncated(pg_sync_session, table):
         pg_sync_session.execute(sa.text(f"TRUNCATE {table}"))
     assert "link fences are never deleted" in str(excinfo.value)
     pg_sync_session.rollback()
+
+
+def test_the_refresh_pointer_attempt_is_indexed(pg_sync_session):
+    """Each deleted refresh outcome checks the pointer table by attempt_id; a scan per row stalls offboard."""
+    from tests.store.migration_harness import index_predicates
+
+    indexes = index_predicates(pg_sync_session.get_bind(), "refresh_outcome_pointer")
+    assert indexes.get("ix_refresh_outcome_pointer_attempt_id") == (("attempt_id",), False, None)

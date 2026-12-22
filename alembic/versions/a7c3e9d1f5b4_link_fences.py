@@ -2,7 +2,8 @@
 # Copyright (C) 2026 Marcin Zieba <marcinpsk@gmail.com>
 """Add the link fences, the device control link sequence and the link claim purpose.
 
-The fences only advance and are never deleted.
+The fences only advance and are never deleted. Index the refresh pointer attempt, which
+every deleted refresh outcome checks, so a device with a long history can be retired.
 
 Revision ID: a7c3e9d1f5b4
 Revises: e4b7c2a9d136
@@ -108,9 +109,12 @@ def upgrade() -> None:
     op.add_column("devices", sa.Column("control_link_seq", sa.BigInteger(), server_default="0", nullable=False))
     op.drop_constraint("ck_device_claim_purpose", "device_claim", type_="check")
     op.create_check_constraint("ck_device_claim_purpose", "device_claim", _NEW_PURPOSES)
+    # Offboard deletes a device's whole refresh history; each row checks this foreign key.
+    op.create_index("ix_refresh_outcome_pointer_attempt_id", "refresh_outcome_pointer", ["attempt_id"], unique=False)
 
 
 def downgrade() -> None:
+    op.drop_index("ix_refresh_outcome_pointer_attempt_id", table_name="refresh_outcome_pointer")
     op.execute("DELETE FROM device_claim WHERE purpose = 'link'")
     op.drop_constraint("ck_device_claim_purpose", "device_claim", type_="check")
     op.create_check_constraint("ck_device_claim_purpose", "device_claim", _OLD_PURPOSES)
