@@ -109,6 +109,16 @@ def test_ci_runs_uv_without_a_certificate_flag():
     assert flagged == []
 
 
+def test_no_workflow_uses_a_trigger_that_github_blocks_on_public_repositories():
+    # GitHub refuses to start a pull_request_target run on a public repository by default.
+    blocked = [
+        path.name
+        for path in sorted(WORKFLOW.parent.glob("*.y*ml"))
+        if "pull_request_target" in (yaml.safe_load(path.read_text(encoding="utf-8")).get(True) or {})
+    ]
+    assert blocked == []
+
+
 def test_zizmor_consumers_share_locked_uv_dependency():
     config = yaml.safe_load(PRE_COMMIT.read_text(encoding="utf-8"))
     assert all(repository["repo"] != _REMOTE_ZIZMOR_HOOK for repository in config["repos"])
