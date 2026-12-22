@@ -117,7 +117,7 @@ exclude = "^alembic/versions/"
 
 [[tool.mypy.overrides]]
 # These libraries do not publish type information.
-module = ["apscheduler.*", "hvac.*"]
+module = ["apscheduler.*", "asyncpg.*", "hvac.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]

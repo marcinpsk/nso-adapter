@@ -29,6 +29,7 @@ from datetime import datetime
 from ipaddress import IPv4Address, IPv6Address
 from typing import Any
 
+import asyncpg
 import structlog
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import DBAPIError, IntegrityError
@@ -364,7 +365,8 @@ async def _cancel_backend(pid: int, backend_start: datetime) -> None:
         failure = "timeout"
     except PoolTimeoutError:
         failure = "pool_timeout"
-    except (DBAPIError, OSError) as exc:
+    except (DBAPIError, OSError, asyncpg.PostgresError, asyncpg.exceptions.InterfaceError) as exc:
+        # The dialect leaves a connect-time refusal (too many clients, starting up, auth) untranslated.
         failure = type(exc).__name__
     if failure is not None:
         logger.warning("link.backend_cancel_failed", reason=failure)

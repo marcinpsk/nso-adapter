@@ -595,11 +595,12 @@ async def test_a_cancelled_effect_is_ended_even_when_its_cancel_request_is_lost(
     assert await scope_of(device_id) == ["description"]
 
 
-@pytest.mark.parametrize("failure", ["pool_timeout", "hang"])
+@pytest.mark.parametrize("failure", ["pool_timeout", "hang", "too_many_connections"])
 async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_nso, rival_engine, monkeypatch, failure):
-    """The cancel's pool checkout times out or hangs; the request still answers retry within its bound."""
+    """The cancel's pool checkout times out, hangs or is refused; the request still answers retry within its bound."""
     import contextlib
 
+    from asyncpg.exceptions import TooManyConnectionsError
     from sqlalchemy.exc import TimeoutError as PoolTimeoutError
     from structlog.testing import capture_logs
 
@@ -628,6 +629,9 @@ async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_n
             return real_session()
         if failure == "hang":
             return hanging_checkout()
+        if failure == "too_many_connections":
+            # The dialect passes a connect-time server refusal through untranslated.
+            raise TooManyConnectionsError("sorry, too many clients already")
         raise PoolTimeoutError("QueuePool limit reached, connection timed out")
 
     monkeypatch.setattr(link, "_cancel_backend", cancel_marked)
@@ -646,6 +650,11 @@ async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_n
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
     assert elapsed < 1.0 + 2.0 + 2.0 + 2.0
     failed = [record for record in logs if record["event"] == "link.backend_cancel_failed"]
-    assert [record["reason"] for record in failed] == ["timeout" if failure == "hang" else "pool_timeout"]
+    expected_reason = {
+        "hang": "timeout",
+        "pool_timeout": "pool_timeout",
+        "too_many_connections": "TooManyConnectionsError",
+    }
+    assert [record["reason"] for record in failed] == [expected_reason[failure]]
     assert await _claim_rows() == []
     assert await scope_of(device_id) == ["description"]
