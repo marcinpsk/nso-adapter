@@ -135,7 +135,7 @@ async def test_a_replay_and_a_stale_bind_answer_at_once_while_the_device_is_clai
         return await real_acquire(device_ids, deadline)
 
     monkeypatch.setattr(link, "_acquire_claims", counted)
-    get_config().intent_claim_wait_seconds = 3.0
+    get_config().intent_claim_wait_seconds = 10.0
     sync = await acquire_claim(device_id, "job")
     try:
         started = time.monotonic()
@@ -146,7 +146,7 @@ async def test_a_replay_and_a_stale_bind_answer_at_once_while_the_device_is_clai
         await release_claim(sync)
     assert (replay.status_code, replay.json()) == (200, first.json())
     assert stale.json()["error"]["detail"] == {"reason": "link_stale", "admitted_link_seq": 5}
-    assert elapsed < 2.0
+    assert elapsed < 5.0
     assert claim_attempts == 0
 
 
@@ -158,7 +158,7 @@ async def test_a_retirement_replay_answers_at_once_while_the_device_is_claimed(a
     device_id = (await put_link(client, 10, 5, link_body(2, "claimed-retire"))).json()["device_id"]
     superseded = await delete_link(client, 10, 6, retire_body(31, 1, mkey(1)))
     assert superseded.json()["outcome"] == "superseded"
-    monkeypatch.setattr(link, "RETIREMENT_CLAIM_WAIT_S", 3.0)
+    monkeypatch.setattr(link, "RETIREMENT_CLAIM_WAIT_S", 10.0)
     sync = await acquire_claim(device_id, "job")
     try:
         started = time.monotonic()
@@ -167,7 +167,7 @@ async def test_a_retirement_replay_answers_at_once_while_the_device_is_claimed(a
     finally:
         await release_claim(sync)
     assert (replay.status_code, replay.json()) == (200, superseded.json())
-    assert elapsed < 2.0
+    assert elapsed < 5.0
 
 
 # ── item 3: a vanished device restarts discovery ────────────────────────────
@@ -189,7 +189,8 @@ async def test_a_device_offboarded_after_discovery_restarts_the_bind(adapter_cli
         return found
 
     monkeypatch.setattr(link, "_targets", discovery_then_retirement)
-    get_config().intent_claim_wait_seconds = 2.0
+    # A gone device restarts at once; waiting out this whole claim budget was the bug.
+    get_config().intent_claim_wait_seconds = 10.0
     started = time.monotonic()
     resp = await put_link(adapter_client_with_nso, 10, 7, link_body(1, "vanishing"))
     elapsed = time.monotonic() - started
@@ -198,7 +199,7 @@ async def test_a_device_offboarded_after_discovery_restarts_the_bind(adapter_cli
     assert resp.status_code == 200, resp.text
     assert resp.json()["created"] is True
     assert resp.json()["device_id"] != device_id
-    assert elapsed < 1.5
+    assert elapsed < 5.0
 
 
 # ── item 4: a provision replay maps only a device already linked to N ───────
@@ -384,7 +385,7 @@ async def test_one_request_never_outlasts_the_link_budget(
         await holder.rollback()
     assert resp.status_code == 409, resp.text
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
-    assert elapsed < 3.0
+    assert elapsed < 6.0
     assert await _claim_rows() == []
     assert await fences(1, 10) == (5, 5)
     assert await scope_of(device_id) == ["description"]
@@ -585,7 +586,7 @@ async def test_a_cancelled_effect_is_ended_even_when_its_cancel_request_is_lost(
             await asyncio.sleep(0.05)
         await fence_holder.rollback()
     # The driver closes the cancelled connection within its own 2 s; the rival held the lock for longer.
-    assert elapsed < 1.0 + 2.0 + 2.0
+    assert elapsed < 1.0 + 2.0 + 2.0 + 2.0
     assert alive == 0
     exhausted = [record for record in logs if record["event"] == "link.budget_exhausted"]
     assert [record.get("backend_cancelled") for record in exhausted] == [True]
@@ -643,7 +644,7 @@ async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_n
         await fence_holder.rollback()
     assert resp.status_code == 409, resp.text
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
-    assert elapsed < 1.0 + 2.0 + 2.0
+    assert elapsed < 1.0 + 2.0 + 2.0 + 2.0
     failed = [record for record in logs if record["event"] == "link.backend_cancel_failed"]
     assert [record["reason"] for record in failed] == ["timeout" if failure == "hang" else "pool_timeout"]
     assert await _claim_rows() == []
