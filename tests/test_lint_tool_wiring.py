@@ -15,8 +15,6 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests._secret_discipline import assert_text_omits
-
 ROOT = Path(__file__).parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 PRE_COMMIT = ROOT / ".pre-commit-config.yaml"
@@ -37,22 +35,12 @@ _ZIZMOR_COLLECTIONS = {"workflows", "actions", "dependabot"}
 _INTERPRETER_NAMES = {"bash", "env", "python", "python3", "sh", "zsh"}
 
 
-def _pinned_partial_paths() -> set[str]:
-    """Read the pin from the script itself: a second copy here would drift silently."""
-    block = re.search(r"^expected_partial_paths = (\{.*?^\})", REVIEW_PATTERNS.read_text(encoding="utf-8"), re.M | re.S)
-    assert block is not None, "check-review-patterns no longer declares expected_partial_paths"
-    return ast.literal_eval(block.group(1))
-
-
-_EXPECTED_PARTIAL_PATHS = _pinned_partial_paths()
-_PINNED_PARTIAL_PATH = sorted(_EXPECTED_PARTIAL_PATHS)[0]
-_UNPINNED_PARTIAL_PATH = "scratch/unpinned-review-pattern.py"
-assert _UNPINNED_PARTIAL_PATH not in _EXPECTED_PARTIAL_PATHS
+_PARTIAL_PATH = "scratch/pep695-review-pattern.py"
 
 
 def _write_opengrep_stub(
     tmp_path: Path,
-    partial_paths: set[str],
+    partial_paths: frozenset[str] = frozenset(),
     *,
     results: list[dict[str, object]] | None = None,
     errors: list[dict[str, object]] | None = None,
@@ -316,118 +304,48 @@ def test_the_opengrep_prerequisite_holds_where_opengrep_is_on_the_path(tmp_path)
     assert result.stderr.strip() == "OpenGrep is required. Install it or set OPENGREP_BIN. See README.md."
 
 
-@pytest.mark.parametrize(
-    ("partial_paths", "changed_path", "heading"),
-    [
-        (
-            _EXPECTED_PARTIAL_PATHS | {"scratch/new-pep695.py"},
-            "scratch/new-pep695.py",
-            "New partially analysed files:",
-        ),
-        (
-            _EXPECTED_PARTIAL_PATHS - {_PINNED_PARTIAL_PATH},
-            _PINNED_PARTIAL_PATH,
-            "Expected partially analysed files no longer reported:",
-        ),
-    ],
-)
-def test_review_pattern_scan_rejects_partial_parse_drift(
-    tmp_path: Path,
-    partial_paths: set[str],
-    changed_path: str,
-    heading: str,
-) -> None:
-    stub, _invocations = _write_opengrep_stub(tmp_path, partial_paths)
+@pytest.mark.parametrize("targets", [[], [_PARTIAL_PATH]])
+def test_review_pattern_scan_rejects_any_partial_parse(tmp_path: Path, targets: list[str]) -> None:
+    stub, _invocations = _write_opengrep_stub(tmp_path, frozenset({_PARTIAL_PATH}))
 
     result = subprocess.run(
-        _SCAN_ARGV,
+        _SCAN_ARGV + targets,
         check=False,
         capture_output=True,
         text=True,
         env=os.environ | {"OPENGREP_BIN": str(stub)},
     )
 
-    assert result.returncode != 0
-    assert "kb #1718" in result.stderr
-    assert heading in result.stderr
-    assert changed_path in result.stderr
-    for unchanged_path in _EXPECTED_PARTIAL_PATHS & partial_paths:
-        assert_text_omits(result.stderr, [unchanged_path])
-
-
-def test_review_pattern_scan_accepts_the_pinned_partial_paths(tmp_path: Path) -> None:
-    stub, _invocations = _write_opengrep_stub(tmp_path, _EXPECTED_PARTIAL_PATHS)
-
-    result = subprocess.run(
-        _SCAN_ARGV,
-        check=False,
-        capture_output=True,
-        text=True,
-        env=os.environ | {"OPENGREP_BIN": str(stub)},
-    )
-
-    assert result.returncode == 0
-    expected = f"OpenGrep partial-parse pin matches exactly ({len(_EXPECTED_PARTIAL_PATHS)} files)."
-    assert result.stdout.strip() == expected
-    assert not result.stderr
-
-
-@pytest.mark.parametrize(
-    ("target", "partial_paths", "expected_count"),
-    [
-        (_UNPINNED_PARTIAL_PATH, set(), 0),
-        (_PINNED_PARTIAL_PATH, {_PINNED_PARTIAL_PATH}, 1),
-    ],
-)
-def test_review_pattern_targeted_scan_checks_only_pins_in_scope(
-    tmp_path: Path,
-    target: str,
-    partial_paths: set[str],
-    expected_count: int,
-) -> None:
-    stub, invocations = _write_opengrep_stub(tmp_path, partial_paths)
-
-    result = subprocess.run(
-        _SCAN_ARGV + [target],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=os.environ | {"OPENGREP_BIN": str(stub)},
-    )
-
-    assert result.returncode == 0
-    noun = "file" if expected_count == 1 else "files"
-    assert result.stdout.strip() == f"OpenGrep partial-parse pin matches scan scope ({expected_count} {noun})."
-    assert not result.stderr
-    assert target in invocations.read_text(encoding="utf-8")
-
-
-def test_review_pattern_targeted_scan_rejects_a_new_partial_parse(tmp_path: Path) -> None:
-    target = _UNPINNED_PARTIAL_PATH
-    stub, _invocations = _write_opengrep_stub(tmp_path, {target})
-
-    result = subprocess.run(
-        _SCAN_ARGV + [target],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=os.environ | {"OPENGREP_BIN": str(stub)},
-    )
-
-    assert result.returncode != 0
+    assert result.returncode == 1
     assert result.stdout == ""
     assert result.stderr.splitlines() == [
-        "OpenGrep partial parsing changed. Inspect kb #1718 and update the pin by hand.",
-        "New partially analysed files:",
-        f"  {target}",
+        "OpenGrep only partially analysed these files, so the rules can miss code in them (kb #1718):",
+        f"  {_PARTIAL_PATH}",
     ]
+
+
+@pytest.mark.parametrize("targets", [[], ["nso_adapter/api"]])
+def test_review_pattern_scan_passes_when_opengrep_parses_every_file(tmp_path: Path, targets: list[str]) -> None:
+    stub, invocations = _write_opengrep_stub(tmp_path)
+
+    result = subprocess.run(
+        _SCAN_ARGV + targets,
+        check=False,
+        capture_output=True,
+        text=True,
+        env=os.environ | {"OPENGREP_BIN": str(stub)},
+    )
+
+    assert result.returncode == 0
+    assert result.stdout == ""
+    assert not result.stderr
+    assert (targets or ["nso_adapter"])[0] in invocations.read_text(encoding="utf-8")
 
 
 def test_review_pattern_scan_renders_findings_from_one_json_scan(tmp_path: Path) -> None:
     message = "Keep this finding text intact: punctuation!"
     stub, invocations = _write_opengrep_stub(
         tmp_path,
-        _EXPECTED_PARTIAL_PATHS,
         results=[
             {
                 "path": "review-patterns.py",
@@ -464,7 +382,6 @@ def test_the_scan_fails_when_opengrep_drops_a_malformed_rule(tmp_path: Path):
     """
     stub, _invocations = _write_opengrep_stub(
         tmp_path,
-        _EXPECTED_PARTIAL_PATHS,
         errors=[{"type": "Rule parse error", "message": "Invalid pattern for Python"}],
     )
 
