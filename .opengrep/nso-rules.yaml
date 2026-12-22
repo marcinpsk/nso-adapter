@@ -323,6 +323,23 @@ rules:
     patterns:
       - pattern: nso_adapter.store.models.DeploymentGeneration(...)
       - pattern-either: *shadow_owner
+  - id: nso-link-control-writer
+    languages: [python]
+    severity: ERROR
+    message: Only the link transaction in core/link.py replaces a device's scope, management addresses or NSO identity (#1930).
+    paths:
+      include: [nso_adapter/**]
+      exclude: [nso_adapter/core/link.py]
+    pattern-either:
+      - pattern: nso_adapter.core.onboarding.set_scope(...)
+      - pattern: nso_adapter.core.onboarding.rekey_device(...)
+      - pattern: nso_adapter.core.failover.upsert_failover_ips(...)
+      - pattern: set_scope(...)
+      - pattern: rekey_device(...)
+      - pattern: upsert_failover_ips(...)
+      - pattern: $OBJECT.set_scope(...)
+      - pattern: $OBJECT.rekey_device(...)
+      - pattern: $OBJECT.upsert_failover_ips(...)
   - id: nso-authority-raw-sql
     languages: [python]
     severity: ERROR
@@ -862,7 +879,6 @@ rules:
         - nso_adapter/core/subinterface.py
         - nso_adapter/core/lag_topology.py
         - nso_adapter/core/interface_mtu.py
-        - nso_adapter/bindings/netbox/scope.py
         - nso_adapter/secrets/vault.py
         - review-patterns.py
     patterns:
