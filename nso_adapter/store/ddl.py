@@ -260,7 +260,7 @@ _LINK_FENCE_DELETE_FUNCTION = "link_fence_reject_delete"
 
 
 def link_fence_table_ddl(table: str) -> tuple[str, ...]:
-    """Guard one fence table: every update must raise its sequence, and no row is ever deleted."""
+    """Guard one fence table: every update must raise its sequence, and no DELETE or TRUNCATE removes a row."""
     return (
         f"""
 CREATE OR REPLACE FUNCTION {_LINK_FENCE_FUNCTION}() RETURNS trigger AS $$
@@ -289,4 +289,7 @@ $$ LANGUAGE plpgsql;
         f"DROP TRIGGER IF EXISTS {table}_never_deleted ON {table}",
         f"CREATE TRIGGER {table}_never_deleted BEFORE DELETE ON {table} "
         f"FOR EACH ROW EXECUTE FUNCTION {_LINK_FENCE_DELETE_FUNCTION}()",
+        f"DROP TRIGGER IF EXISTS {table}_never_truncated ON {table}",
+        f"CREATE TRIGGER {table}_never_truncated BEFORE TRUNCATE ON {table} "
+        f"FOR EACH STATEMENT EXECUTE FUNCTION {_LINK_FENCE_DELETE_FUNCTION}()",
     )

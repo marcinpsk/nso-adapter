@@ -902,8 +902,9 @@ and waits for no claim.
 intent-claim wait, 5 s by default, for a bind; about 1 s for a retirement), every pass and
 every lock wait count against this one budget. When the budget runs out before the commit,
 the transaction rolls back, the claims are released and the answer is `409 retry`. Only the
-commit and the claim releases follow the budget, so a client timeout above 20 s plus one
-commit (the plugin's default of 30 s) always receives the adapter's answer.
+commit and the claim release follow the budget, and the release waits at most 3 s for its
+claim row lock. So one request takes at most 20 s + 3 s + one commit, and a client timeout
+above that (the plugin's default of 30 s) always receives the adapter's answer.
 
 ### `PUT /api/v1/netbox-devices/{id}/link`
 Headers: `X-Link-Seq` (required). Request (every field required, no extra fields):

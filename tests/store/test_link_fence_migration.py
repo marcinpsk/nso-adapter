@@ -129,3 +129,11 @@ def test_a_fence_row_is_never_deleted(pg_sync_session, insert, table, key_column
     assert "link fences are never deleted" in str(excinfo.value)
     pg_sync_session.rollback()
     assert pg_sync_session.scalar(sa.text(f"SELECT link_seq FROM {table} WHERE {key_column} = 5")) == 10
+
+
+@pytest.mark.parametrize("table", ["link_head", "netbox_link"])
+def test_a_fence_table_is_never_truncated(pg_sync_session, table):
+    with pytest.raises(sa.exc.IntegrityError) as excinfo:
+        pg_sync_session.execute(sa.text(f"TRUNCATE {table}"))
+    assert "link fences are never deleted" in str(excinfo.value)
+    pg_sync_session.rollback()

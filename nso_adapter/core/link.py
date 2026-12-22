@@ -229,7 +229,7 @@ async def _device_exists(device_id: int) -> bool:
 
 async def _release(claims: list[ClaimRegistration]) -> None:
     for reg in claims:
-        await release_claim(reg)
+        await release_claim(reg, lock_timeout_ms=_LINK_LOCK_TIMEOUT_MS)
 
 
 async def _begin_effect(db: AsyncSession, claims: list[ClaimRegistration]) -> None:
@@ -305,7 +305,6 @@ async def _run_passes(effect, discover, claim_wait_s: float) -> Any:
         finally:
             if claims_open:
                 await _release(claims)
-        logger.info("link.pass_restarted")
     raise LinkRetry("the link targets kept changing")
 
 
@@ -317,12 +316,15 @@ async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistratio
             return await effect(db, claims)
     except TimeoutError:
         budget_spent = True
-    except (_Restart, ClaimLostError):
+    except (_Restart, ClaimLostError) as exc:
         await db.rollback()
+        logger.info("link.pass_restarted", reason=type(exc).__name__)
     except DBAPIError as exc:
         await db.rollback()
-        if getattr(exc.orig, "sqlstate", None) not in _TRANSIENT_SQLSTATES:
+        sqlstate = getattr(exc.orig, "sqlstate", None)
+        if sqlstate not in _TRANSIENT_SQLSTATES:
             raise
+        logger.info("link.pass_restarted", reason="transient", sqlstate=sqlstate)
     if budget_spent:
         logger.warning("link.budget_exhausted", budget_s=LINK_REQUEST_BUDGET_S)
         raise LinkRetry("the link request used its whole budget")

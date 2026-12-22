@@ -100,6 +100,11 @@ def upgrade() -> None:
             f"CREATE TRIGGER {table}_never_deleted BEFORE DELETE ON {table} "
             "FOR EACH ROW EXECUTE FUNCTION link_fence_reject_delete()"
         )
+        op.execute(f"DROP TRIGGER IF EXISTS {table}_never_truncated ON {table}")
+        op.execute(
+            f"CREATE TRIGGER {table}_never_truncated BEFORE TRUNCATE ON {table} "
+            "FOR EACH STATEMENT EXECUTE FUNCTION link_fence_reject_delete()"
+        )
     op.add_column("devices", sa.Column("control_link_seq", sa.BigInteger(), server_default="0", nullable=False))
     op.drop_constraint("ck_device_claim_purpose", "device_claim", type_="check")
     op.create_check_constraint("ck_device_claim_purpose", "device_claim", _NEW_PURPOSES)

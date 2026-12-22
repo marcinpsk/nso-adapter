@@ -47,26 +47,46 @@ async def _claim_rows() -> list[int]:
 # ── item 1: deadlock and statement timeout restart the pass ─────────────────
 
 
-async def test_a_deadlock_against_a_claimless_refresh_restarts_the_bind(adapter_client_with_nso, rival_engine):
+async def test_a_deadlock_against_a_claimless_refresh_restarts_the_bind(
+    adapter_client_with_nso, rival_engine, store_engine
+):
     """A refresh holds KEY SHARE on the device and asks for a family fence the bind holds."""
+    from sqlalchemy import event
+    from structlog.testing import capture_logs
+
     from nso_adapter.store.outcome_store import _FAMILY_ORDINAL
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "deadlock"))).json()["device_id"]
     ordinal = next(iter(_FAMILY_ORDINAL.values()))
-    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
-    async with maker() as refresh:
-        # The bind must be the side PostgreSQL aborts, so only it runs the deadlock check.
-        await refresh.execute(sa.text("SET deadlock_timeout = '30s'"))
-        await refresh.execute(sa.text("SELECT id FROM devices WHERE id = :id FOR KEY SHARE"), {"id": device_id})
-        bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "deadlock", attributes=("mtu",))))
-        await _wait_for_lock_wait(rival_engine)
-        await refresh.execute(
-            sa.text("SELECT pg_advisory_xact_lock(:device_id, :ordinal)"), {"device_id": device_id, "ordinal": ordinal}
-        )
-        await refresh.commit()
 
-    resp = await asyncio.wait_for(bind, timeout=30)
+    def short_deadlock_check(dbapi_connection, _record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("SET deadlock_timeout = '200ms'")
+        cursor.close()
+
+    # The bind side checks for the deadlock well inside its 3 s lock timeout, the rival never.
+    event.listen(store_engine.sync_engine, "connect", short_deadlock_check)
+    await store_engine.dispose()
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    try:
+        with capture_logs() as logs:
+            async with maker() as refresh:
+                await refresh.execute(sa.text("SET deadlock_timeout = '30s'"))
+                await refresh.execute(sa.text("SELECT id FROM devices WHERE id = :id FOR KEY SHARE"), {"id": device_id})
+                bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "deadlock", attributes=("mtu",))))
+                await _wait_for_lock_wait(rival_engine)
+                await refresh.execute(
+                    sa.text("SELECT pg_advisory_xact_lock(:device_id, :ordinal)"),
+                    {"device_id": device_id, "ordinal": ordinal},
+                )
+                await refresh.commit()
+            resp = await asyncio.wait_for(bind, timeout=30)
+    finally:
+        event.remove(store_engine.sync_engine, "connect", short_deadlock_check)
+
+    restarts = [record for record in logs if record["event"] == "link.pass_restarted"]
+    assert [record.get("sqlstate") for record in restarts] == ["40P01"]
     assert resp.status_code == 200, resp.text
     assert await scope_of(device_id) == ["mtu"]
     assert await _claim_rows() == []
@@ -370,3 +390,39 @@ async def test_one_request_never_outlasts_the_link_budget(
     assert await scope_of(device_id) == ["description"]
     async with session() as db:
         assert await db.get(Device, device_id) is not None
+
+
+async def test_a_claim_release_after_the_budget_waits_no_longer_than_one_lock_bound(
+    adapter_client_with_nso, rival_engine, monkeypatch
+):
+    """Another session takes the claim row after the cancelled effect; the release gives up after its bound."""
+    import nso_adapter.core.link as link
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "release-bound"))).json()["device_id"]
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    monkeypatch.setattr(link, "_LINK_LOCK_TIMEOUT_MS", 2_000)
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as fence_holder, maker() as claim_holder:
+        await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
+        started = time.monotonic()
+        bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "release-bound", attributes=("mtu",))))
+        await _wait_for_lock_wait(rival_engine)
+        claim_lock = asyncio.create_task(
+            claim_holder.execute(
+                sa.text("SELECT 1 FROM device_claim WHERE device_id = :id FOR UPDATE"), {"id": device_id}
+            )
+        )
+        await _wait_for_lock_wait(rival_engine, count=2)
+        try:
+            resp = await asyncio.wait_for(bind, timeout=8)
+            elapsed = time.monotonic() - started
+        finally:
+            await claim_lock
+            await claim_holder.rollback()
+            await fence_holder.rollback()
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert elapsed < 1.0 + 2.0 + 2.0
+    async with session() as db:
+        await db.execute(sa.delete(DeviceClaim).where(DeviceClaim.device_id == device_id))
+        await db.commit()
