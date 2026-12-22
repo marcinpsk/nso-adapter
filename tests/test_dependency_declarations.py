@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from pathlib import Path
 
@@ -23,3 +24,12 @@ def test_pydantic_floor_keeps_exclude_if_fields_optional_in_the_schema() -> None
     specifier = _declared("pydantic").specifier
     assert not specifier.contains("2.12.3")
     assert specifier.contains("2.12.4")
+
+
+def test_the_image_runs_the_python_that_the_suite_tests() -> None:
+    # uv runs the suite on .python-version, so an image bump must move it too.
+    tested = (_REPO_ROOT / ".python-version").read_text().strip()
+    for dockerfile in ("Dockerfile", "Dockerfile.dev"):
+        images = re.findall(r"^FROM python:(\S+?)-slim\b", (_REPO_ROOT / dockerfile).read_text(), re.M)
+        assert images, f"{dockerfile} no longer builds from an official python:<version>-slim image"
+        assert set(images) == {tested}, dockerfile

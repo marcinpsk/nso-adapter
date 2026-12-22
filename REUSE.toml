@@ -4,9 +4,11 @@
 version = 1
 
 # Files that cannot carry a comment header, or that a tool writes: JSON, plain
-# Markdown, the Alembic template, and uv.lock/CHANGELOG.md (semantic-release rewrites both).
+# Markdown, the Alembic template, .python-version (uv reads a bare version), and
+# uv.lock/CHANGELOG.md (semantic-release rewrites both).
 [[annotations]]
 path = [
+    ".python-version",
     ".github/copilot-instructions.md",
     "CHANGELOG.md",
     "README.md",

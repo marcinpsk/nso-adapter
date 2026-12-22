@@ -73,7 +73,8 @@ def test_openapi_matches_committed_snapshot(openapi_schema):
         raise AssertionError(
             "OpenAPI schema drifted from the committed snapshot. If the change is "
             "intentional, regenerate it:\n"
-            "    uv run --native-tls -- python -m tests.api.gen_openapi --write\n\n" + _unified_diff(expected, current)
+            "    uv run --system-certs -- python -m tests.api.gen_openapi --write\n\n"
+            + _unified_diff(expected, current)
         )
 
 
