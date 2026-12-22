@@ -25,7 +25,7 @@ JSON, so this measures serialization strategy, not output shape.
 
 Run (host, from the repo root, against the throwaway test server)::
 
-    uv run --native-tls python scripts/response_model_perf_spike.py
+    uv run --system-certs python scripts/response_model_perf_spike.py
 
 Prints only timings + payload sizes. The only writes are throwaway rows in a database
 this script DROPs and re-CREATEs on each run (``NSO_ADAPTER_SPIKE_DB_URL`` to override) —

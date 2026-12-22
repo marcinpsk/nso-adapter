@@ -29,7 +29,10 @@ _RESTRICTED_PATH = "/usr/bin:/bin"
 _MISSING_OPENGREP = "opengrep-that-this-test-never-installs"
 
 _REMOTE_ZIZMOR_HOOK = "https://github.com/zizmorcore/zizmor-pre-commit"
-_ZIZMOR_UV_PREFIX = ["uv", "run", "--locked", "--native-tls", "--", "zizmor"]
+# Local hooks run behind TLS interception; CI runners do not, so CI passes no certificate flag.
+_ZIZMOR_HOOK_PREFIX = ["uv", "run", "--locked", "--system-certs", "--", "zizmor"]
+_ZIZMOR_CI_PREFIX = ["uv", "run", "--locked", "--", "zizmor"]
+_UV_CERTIFICATE_FLAG = re.compile(r"(?<![\w-])--(?:native-tls|system-certs)(?![\w-])")
 _ZIZMOR_COLLECTIONS = {"workflows", "actions", "dependabot"}
 _INTERPRETER_NAMES = {"bash", "env", "python", "python3", "sh", "zsh"}
 
@@ -95,6 +98,41 @@ def _ci_zizmor_command() -> list[str]:
     return commands[0]
 
 
+def test_ci_runs_uv_without_a_certificate_flag():
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    flagged = [
+        step["run"]
+        for job in workflow["jobs"].values()
+        for step in job.get("steps", [])
+        if isinstance(step.get("run"), str) and _UV_CERTIFICATE_FLAG.search(step["run"])
+    ]
+    assert flagged == []
+
+
+def _workflow_triggers(workflow: dict) -> dict | list | str:
+    # YAML 1.1 loads a bare `on:` key as boolean True; a quoted "on" key stays a string.
+    return workflow.get(True) or workflow.get("on") or {}
+
+
+def _workflows_with_blocked_trigger(directory: Path) -> list[str]:
+    return [
+        path.name
+        for path in sorted(directory.glob("*.y*ml"))
+        if "pull_request_target" in _workflow_triggers(yaml.safe_load(path.read_text(encoding="utf-8")))
+    ]
+
+
+def test_no_workflow_uses_a_trigger_that_github_blocks_on_public_repositories():
+    # GitHub refuses to start a pull_request_target run on a public repository by default.
+    assert _workflows_with_blocked_trigger(WORKFLOW.parent) == []
+
+
+@pytest.mark.parametrize("on_key", ["on", '"on"', "'on'"])
+def test_blocked_trigger_check_reads_bare_and_quoted_on_keys(tmp_path, on_key):
+    (tmp_path / "title.yml").write_text(f"{on_key}:\n  pull_request_target: {{}}\njobs: {{}}\n", encoding="utf-8")
+    assert _workflows_with_blocked_trigger(tmp_path) == ["title.yml"]
+
+
 def test_zizmor_consumers_share_locked_uv_dependency():
     config = yaml.safe_load(PRE_COMMIT.read_text(encoding="utf-8"))
     assert all(repository["repo"] != _REMOTE_ZIZMOR_HOOK for repository in config["repos"])
@@ -108,7 +146,7 @@ def test_zizmor_consumers_share_locked_uv_dependency():
     ]
     assert len(hooks) == 1, f"expected one local Zizmor hook, found: {hooks}"
     hook = hooks[0]
-    assert shlex.split(hook["entry"]) == _ZIZMOR_UV_PREFIX
+    assert shlex.split(hook["entry"]) == _ZIZMOR_HOOK_PREFIX
     assert hook["language"] == "system"
     assert hook["types"] == ["yaml"]
     assert hook["pass_filenames"] is True
@@ -127,7 +165,7 @@ def test_zizmor_consumers_share_locked_uv_dependency():
     assert not hook_files.search("deployment.yaml")
 
     ci_command = _ci_zizmor_command()
-    assert ci_command[: len(_ZIZMOR_UV_PREFIX)] == _ZIZMOR_UV_PREFIX
+    assert ci_command[: len(_ZIZMOR_CI_PREFIX)] == _ZIZMOR_CI_PREFIX
     assert "--no-progress" in ci_command
     assert ci_command[-1] == "."
     collections = {token.removeprefix("--collect=") for token in ci_command if token.startswith("--collect=")}
@@ -146,7 +184,7 @@ def test_outcome_exception_alias_guard_runs_before_commit() -> None:
     assert len(hooks) == 1
     hook = hooks[0]
     command = shlex.split(hook["entry"])
-    assert command[:5] == ["uv", "run", "--locked", "--native-tls", "--"]
+    assert command[:5] == ["uv", "run", "--locked", "--system-certs", "--"]
     assert command[5] == "pytest"
     assert "tests/core/test_importer_failure_sinks.py::test_guarded_modules_never_log_raw_exception_text" in command
     assert "tests/core/test_importer_failure_sinks.py::test_importer_never_logs_raw_exception_text" in command

@@ -14,7 +14,7 @@ drop guard.
 
 Regenerate deliberately, after an intended schema change::
 
-    uv run --native-tls -- python -m tests.api.gen_openapi --write
+    uv run --system-certs -- python -m tests.api.gen_openapi --write
 """
 
 from __future__ import annotations
