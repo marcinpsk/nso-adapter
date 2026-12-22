@@ -299,3 +299,29 @@ def execution_evidence_immutability_drop_ddl() -> tuple[str, ...]:
         "DROP TRIGGER IF EXISTS execution_attempt_immutable ON apply_execution_attempt",
         "DROP FUNCTION IF EXISTS execution_attempt_reject_rewrite()",
     )
+
+
+#: The two link fence tables (#1930). Each row orders one key's link requests.
+LINK_FENCE_TABLES: tuple[str, ...] = ("link_head", "netbox_link")
+_LINK_FENCE_FUNCTION = "link_fence_reject_regression"
+
+
+def link_fence_table_ddl(table: str) -> tuple[str, ...]:
+    """Return the statements that guard one fence table: every update must advance its sequence."""
+    return (
+        f"""
+CREATE OR REPLACE FUNCTION {_LINK_FENCE_FUNCTION}() RETURNS trigger AS $$
+BEGIN
+    IF NEW.link_seq <= OLD.link_seq THEN
+        RAISE EXCEPTION USING
+            ERRCODE = 'integrity_constraint_violation',
+            MESSAGE = TG_TABLE_NAME || ': the link sequence may only increase';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+""".strip(),
+        f"DROP TRIGGER IF EXISTS {table}_seq_monotonic ON {table}",
+        f"CREATE TRIGGER {table}_seq_monotonic BEFORE UPDATE ON {table} "
+        f"FOR EACH ROW EXECUTE FUNCTION {_LINK_FENCE_FUNCTION}()",
+    )

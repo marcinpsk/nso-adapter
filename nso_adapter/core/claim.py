@@ -14,7 +14,7 @@ in-flight transaction commits or aborts, and once the DELETE commits no later tr
 can re-acquire the lock, because the row is gone.
 
 The rule this module exists to enforce, and it is purpose-independent — ``job``,
-``intent_put``, ``teardown``, ``sweep`` and ``failover`` all acquire the same claim:
+``intent_put``, ``teardown``, ``sweep``, ``failover`` and ``link`` all acquire the same claim:
 
     every transaction containing an effect performed on behalf of a claim must, before
     its first effectful statement, take that claim's row lock, and hold it to commit.
@@ -59,8 +59,8 @@ from nso_adapter.store.models import DeviceClaim, GenerationStatus, Job, JobStat
 
 logger = structlog.get_logger(__name__)
 
-# The five holders. A closed set, mirrored by ck_device_claim_purpose.
-PURPOSES = frozenset({"job", "intent_put", "teardown", "sweep", "failover"})
+# The six holders. A closed set, mirrored by ck_device_claim_purpose.
+PURPOSES = frozenset({"job", "intent_put", "teardown", "sweep", "failover", "link"})
 
 # PostgreSQL's lock_not_available. Read from the SQLSTATE rather than matched in the
 # message, which is locale- and version-dependent.
