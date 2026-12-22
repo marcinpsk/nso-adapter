@@ -10,7 +10,7 @@
   so it cannot drift silently between reviews:
   - **`tests/api/test_openapi_snapshot.py`** — a schema-change review gate:
     `create_app().openapi()` must equal the committed `tests/api/openapi_snapshot.json`
-    (regenerate deliberately via `uv run --native-tls -- python -m tests.api.gen_openapi --write`).
+    (regenerate deliberately via `uv run --system-certs -- python -m tests.api.gen_openapi --write`).
     It also asserts no disambiguation-qualified component names and no dangling internal `$ref`s.
     Framing: the snapshot flags any *schema* change but cannot catch a handler that emits a
     key its `response_model` lacks (the rendered schema is unchanged) — that is the golden tests' job.

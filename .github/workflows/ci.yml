@@ -33,22 +33,22 @@ jobs:
         run: uv sync --all-groups --locked
 
       - name: Ruff lint
-        run: uv run --native-tls -- ruff check .
+        run: uv run -- ruff check .
 
       - name: Ruff format check
-        run: uv run --native-tls -- ruff format --check .
+        run: uv run -- ruff format --check .
 
       - name: Type check (mypy, new errors only)
-        run: uv run --native-tls -- scripts/mypy-gate.sh
+        run: uv run -- scripts/mypy-gate.sh
 
       # Audit each GitHub configuration kind with the dependency resolved in uv.lock.
       # The explicit collection list also includes Dependabot configuration.
       - name: Zizmor (GitHub Actions security audit)
         run: >-
-          uv run --locked --native-tls -- zizmor --no-progress
+          uv run --locked -- zizmor --no-progress
           --collect=workflows --collect=actions --collect=dependabot .
       - name: REUSE compliance
-        run: uv run --locked --native-tls -- reuse lint
+        run: uv run --locked -- reuse lint
 
   container-smoke:
     name: Container runtime smoke test
@@ -146,4 +146,4 @@ jobs:
           NSO_ADAPTER_TEST_STRICT_TEARDOWN: "1"   # a straggler connection fails CI
           NSO_ADAPTER_TEST_NO_SKIPS: "1"          # any skip fails CI (conftest pytest_sessionfinish)
           TZ: America/New_York                    # NOT UTC — a UTC runner cannot observe the naive/aware offset bug
-        run: uv run --native-tls -- pytest -q
+        run: uv run -- pytest -q
