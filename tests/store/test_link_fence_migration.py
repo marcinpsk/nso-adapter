@@ -113,3 +113,19 @@ def test_the_migration_downgrades_and_upgrades(pg_provisioner):
             assert not {"link_head", "netbox_link"} & set(insp.get_table_names())
             assert "control_link_seq" not in {column["name"] for column in insp.get_columns("devices")}
         alembic(url, "upgrade", _REVISION)
+
+
+@pytest.mark.parametrize(
+    ("insert", "table", "key_column"),
+    [(_HEAD_INSERT, "link_head", "management_key"), (_LINK_INSERT, "netbox_link", "netbox_device_id")],
+)
+def test_a_fence_row_is_never_deleted(pg_sync_session, insert, table, key_column):
+    """A fence outlives its device, so a create that never arrived is refused later."""
+    pg_sync_session.execute(insert, {"key": 5, "seq": 10})
+    pg_sync_session.commit()
+
+    with pytest.raises(sa.exc.IntegrityError) as excinfo:
+        pg_sync_session.execute(sa.text(f"DELETE FROM {table} WHERE {key_column} = 5"))
+    assert "link fences are never deleted" in str(excinfo.value)
+    pg_sync_session.rollback()
+    assert pg_sync_session.scalar(sa.text(f"SELECT link_seq FROM {table} WHERE {key_column} = 5")) == 10

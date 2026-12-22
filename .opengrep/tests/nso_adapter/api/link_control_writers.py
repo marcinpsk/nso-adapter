@@ -3,7 +3,7 @@
 from nso_adapter.core import failover
 from nso_adapter.core import onboarding as lifecycle
 from nso_adapter.core.failover import upsert_failover_ips as store_addresses
-from nso_adapter.core.onboarding import rekey_device, set_scope
+from nso_adapter.core.onboarding import offboard_device, rekey_device, set_scope
 
 
 async def update_scope(db, device, body):
@@ -23,6 +23,13 @@ async def patch_device(db, device, body):
 async def scheduled_scope_reconcile(db, device, record):
     # ruleid: nso-link-control-writer
     await failover.upsert_failover_ips(db, device, record.primary_ip, record.oob_ip)
+
+
+async def offboard_by_id(db, device):
+    # ruleid: nso-link-control-writer
+    await offboard_device(db, device)
+    # ruleid: nso-link-control-writer
+    await lifecycle.offboard_device(db, device)
 
 
 async def set_scope_is_defined_here(db, device, attributes):

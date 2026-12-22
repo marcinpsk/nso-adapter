@@ -2,6 +2,8 @@
 # Copyright (C) 2026 Marcin Zieba <marcinpsk@gmail.com>
 """Add the link fences, the device control link sequence and the link claim purpose.
 
+The fences only advance and are never deleted.
+
 Revision ID: a7c3e9d1f5b4
 Revises: e4b7c2a9d136
 Create Date: 2026-12-22
@@ -29,6 +31,13 @@ BEGIN
             MESSAGE = TG_TABLE_NAME || ': the link sequence may only increase';
     END IF;
     RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;"""
+_FENCE_DELETE_FUNCTION = """CREATE OR REPLACE FUNCTION link_fence_reject_delete() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION USING
+        ERRCODE = 'integrity_constraint_violation',
+        MESSAGE = TG_TABLE_NAME || ': link fences are never deleted';
 END;
 $$ LANGUAGE plpgsql;"""
 _FENCE_TABLES = ("link_head", "netbox_link")
@@ -80,10 +89,16 @@ def upgrade() -> None:
     )
     for table in _FENCE_TABLES:
         op.execute(_FENCE_FUNCTION)
+        op.execute(_FENCE_DELETE_FUNCTION)
         op.execute(f"DROP TRIGGER IF EXISTS {table}_seq_monotonic ON {table}")
         op.execute(
             f"CREATE TRIGGER {table}_seq_monotonic BEFORE UPDATE ON {table} "
             "FOR EACH ROW EXECUTE FUNCTION link_fence_reject_regression()"
+        )
+        op.execute(f"DROP TRIGGER IF EXISTS {table}_never_deleted ON {table}")
+        op.execute(
+            f"CREATE TRIGGER {table}_never_deleted BEFORE DELETE ON {table} "
+            "FOR EACH ROW EXECUTE FUNCTION link_fence_reject_delete()"
         )
     op.add_column("devices", sa.Column("control_link_seq", sa.BigInteger(), server_default="0", nullable=False))
     op.drop_constraint("ck_device_claim_purpose", "device_claim", type_="check")
@@ -98,3 +113,4 @@ def downgrade() -> None:
     op.drop_table("netbox_link")
     op.drop_table("link_head")
     op.execute("DROP FUNCTION IF EXISTS link_fence_reject_regression()")
+    op.execute("DROP FUNCTION IF EXISTS link_fence_reject_delete()")

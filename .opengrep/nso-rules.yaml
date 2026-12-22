@@ -326,20 +326,30 @@ rules:
   - id: nso-link-control-writer
     languages: [python]
     severity: ERROR
-    message: Only the link transaction in core/link.py replaces a device's scope, management addresses or NSO identity (#1930).
+    message: >-
+      Only the link transaction in core/link.py replaces a device's scope, management addresses or NSO
+      identity, or offboards it; the claimed teardown_device is the one other offboard caller (#1930).
+      Direct ORM writes, getattr calls and stored references stay outside this rule.
     paths:
       include: [nso_adapter/**]
       exclude: [nso_adapter/core/link.py]
-    pattern-either:
-      - pattern: nso_adapter.core.onboarding.set_scope(...)
-      - pattern: nso_adapter.core.onboarding.rekey_device(...)
-      - pattern: nso_adapter.core.failover.upsert_failover_ips(...)
-      - pattern: set_scope(...)
-      - pattern: rekey_device(...)
-      - pattern: upsert_failover_ips(...)
-      - pattern: $OBJECT.set_scope(...)
-      - pattern: $OBJECT.rekey_device(...)
-      - pattern: $OBJECT.upsert_failover_ips(...)
+    patterns:
+      - pattern-either:
+          - pattern: nso_adapter.core.onboarding.set_scope(...)
+          - pattern: nso_adapter.core.onboarding.rekey_device(...)
+          - pattern: nso_adapter.core.onboarding.offboard_device(...)
+          - pattern: nso_adapter.core.failover.upsert_failover_ips(...)
+          - pattern: set_scope(...)
+          - pattern: rekey_device(...)
+          - pattern: offboard_device(...)
+          - pattern: upsert_failover_ips(...)
+          - pattern: $OBJECT.set_scope(...)
+          - pattern: $OBJECT.rekey_device(...)
+          - pattern: $OBJECT.offboard_device(...)
+          - pattern: $OBJECT.upsert_failover_ips(...)
+      - pattern-not-inside: |
+          async def teardown_device(...):
+              ...
   - id: nso-authority-raw-sql
     languages: [python]
     severity: ERROR
@@ -529,63 +539,22 @@ rules:
   - id: nso-api-conflict-handler-contract
     languages: [python]
     severity: ERROR
-    message: Use one approved authored LookupError conflict handler and its stable reason.
+    message: The device API handles no LookupError; refuse with an authored message and a stable reason instead.
     paths:
       include:
         - nso_adapter/api/devices.py
         - review-patterns.py
-    patterns:
-      - pattern-either:
-          - pattern: |
-              try:
-                ...
-              except LookupError as $EXCEPTION:
-                $HANDLER
-          - pattern: |
-              try:
-                ...
-              except LookupError:
-                $HANDLER
-      - pattern-not: |
-          try:
-            ...
-          except LookupError:
-            refused = api_error(
-                409,
-                "conflict",
-                _NETBOX_DEVICE_CLAIMED_MESSAGE,
-                {"reason": "netbox_device_claimed"},
-            )
-      - pattern-not: |
-          try:
-            ...
-          except LookupError:
-            refused = api_error(
-                409,
-                "conflict",
-                _DEVICE_IDENTITY_CLAIMED_MESSAGE,
-                {"reason": "identity_claimed"},
-            )
-      - pattern-not: |
+    pattern-either:
+      - pattern: |
           try:
             ...
           except LookupError as $EXCEPTION:
-            refused = api_error(
-                409,
-                "conflict",
-                _NETBOX_DEVICE_CLAIMED_MESSAGE,
-                {"reason": "netbox_device_claimed"},
-            )
-      - pattern-not: |
+            $HANDLER
+      - pattern: |
           try:
             ...
-          except LookupError as $EXCEPTION:
-            refused = api_error(
-                409,
-                "conflict",
-                _DEVICE_IDENTITY_CLAIMED_MESSAGE,
-                {"reason": "identity_claimed"},
-            )
+          except LookupError:
+            $HANDLER
   - id: nso-failure-detail-raw-exception-renderer
     languages: [python]
     severity: ERROR
