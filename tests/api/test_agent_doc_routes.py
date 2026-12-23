@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+from http import HTTPMethod
 from pathlib import Path
 
 from fastapi.routing import iter_route_contexts
@@ -12,7 +13,7 @@ from fastapi.routing import iter_route_contexts
 from nso_adapter.main import create_app
 
 _INSTRUCTIONS = Path(__file__).resolve().parents[2] / ".github" / "copilot-instructions.md"
-_METHOD = r"(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)"
+_METHOD = "(?:" + "|".join(method.value for method in HTTPMethod) + ")"
 _MENTION = re.compile(rf"\b({_METHOD}(?:/{_METHOD})*) +(/(?:api|devices)[A-Za-z0-9_{{}}/.-]*)")
 
 
@@ -32,9 +33,11 @@ def _named_endpoints(text: str) -> set[tuple[str, str]]:
 def test_a_combined_mention_names_every_method():
     text = (
         "Use PUT/GET /api/v1/devices/{id}/scope, then POST/DELETE /devices/{id}/x and GET /devices for the list,"
-        " and PATCH/HEAD /api/v1/devices/{id}/y"
+        " and PATCH/HEAD /api/v1/devices/{id}/y and GET/TRACE /api/v1/z"
     )
     assert _named_endpoints(text) == {
+        ("GET", "/api/v1/z"),
+        ("TRACE", "/api/v1/z"),
         ("PATCH", "/api/v1/devices/{}/y"),
         ("HEAD", "/api/v1/devices/{}/y"),
         ("PUT", "/api/v1/devices/{}/scope"),
