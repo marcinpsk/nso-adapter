@@ -157,6 +157,49 @@ async def test_list_devices_reports_the_link_key_of_each_netbox_device(adapter_c
 
 
 @pytest.mark.anyio
+async def test_list_devices_reads_each_device_and_its_link_key_from_one_snapshot(
+    adapter_client, rival_engine, monkeypatch
+):
+    """A bind that commits between the device read and the link-key read is not paired with the older read."""
+    import sqlalchemy as sa
+    from sqlalchemy.dialects.postgresql import insert
+
+    import nso_adapter.api.devices as devices_api
+    from nso_adapter.store.models import NetboxLink
+
+    device_id = await seed_device(nso_device_name="dev-snapshot", netbox_device_id=301)
+    async with session() as db:
+        await db.execute(
+            insert(NetboxLink).values(
+                netbox_device_id=301,
+                link_seq=4,
+                last_op_kind="bind",
+                last_op_id="17",
+                key_management=17,
+                last_result={"status_code": 200, "body": {}},
+                admitted_at=TS,
+            )
+        )
+        await db.commit()
+    real_summaries = devices_api._state_summaries
+
+    async def rebound_then_summarized(device_ids, db):
+        async with rival_engine.begin() as rival:
+            await rival.execute(
+                sa.text(
+                    "UPDATE netbox_link SET link_seq = 5, last_op_id = '18', key_management = 18 "
+                    "WHERE netbox_device_id = 301"
+                )
+            )
+        return await real_summaries(device_ids, db)
+
+    monkeypatch.setattr(devices_api, "_state_summaries", rebound_then_summarized)
+    body = (await adapter_client.get("/api/v1/devices", headers=AUTH)).json()
+
+    assert {row["id"]: row["link_key"] for row in body} == {device_id: {"kind": "management", "management_key": 17}}
+
+
+@pytest.mark.anyio
 async def test_get_device_maximal_golden(adapter_client):
     device_id = await seed_device(nso_device_name="dev-max", netbox_device_id=102, attributes=["description", "mtu"])
     await _seed_failover(device_id)

@@ -420,7 +420,8 @@ management row that last bound it (`{"kind": "management", "management_key": <in
 provision attempt that mapped it before its first bind
 (`{"kind": "provision", "provision_attempt_id": "<uuid>"}`), or `null` when no operation
 holds it (a device mapped before the link fences, a retired key, or no NetBox id). The
-plugin's orphan pass sends this key as the `expected_keys` of an orphan retirement.
+plugin's orphan pass sends this key as the `expected_keys` of an orphan retirement. The list
+reads every device and its `link_key` from one snapshot.
 
 ### `GET /api/v1/devices/by-nso` → `200 | 404`
 

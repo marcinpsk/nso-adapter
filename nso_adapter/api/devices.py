@@ -579,7 +579,7 @@ def _device_generation_out(row) -> dict:
     response_model_exclude_unset=True,
     responses={**RESP_401},
 )
-async def list_devices(db: AsyncSession = Depends(get_db)):
+async def list_devices(db: AsyncSession = Depends(get_read_db)):
     from nso_adapter.core.link_fence import current_key
     from nso_adapter.store.models import NetboxLink
 
