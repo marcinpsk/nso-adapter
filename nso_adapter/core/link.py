@@ -386,6 +386,8 @@ async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistratio
                 decided = await effect(db, claims)
                 if decided[1]:
                     await db.flush()  # the commit after the budget then sends only COMMIT
+                    if time.monotonic() >= deadline:  # resumed late, before the timeout callback ran
+                        raise TimeoutError
                 else:
                     await db.rollback()
                 return decided

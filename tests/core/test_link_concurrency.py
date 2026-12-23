@@ -1018,3 +1018,34 @@ async def test_every_step_spends_one_shared_budget(adapter_client_with_nso, riva
     assert answered, f"the request answered only after {elapsed:.1f} s"
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
     assert await fences(1, 10) == (5, 5)
+
+
+async def test_an_effect_that_resumes_after_the_budget_does_not_commit(adapter_client_with_nso, monkeypatch):
+    """The event loop is blocked past the budget after the last statement of the effect; the timer has not run."""
+    from sqlalchemy import event
+
+    import nso_adapter.core.link as link
+    from nso_adapter.store.db import get_engine
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "late-resume"))).json()["device_id"]
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    blocked: list[bool] = []
+
+    def block_after_the_claim_drop(_conn, _cursor, statement, *_rest):
+        if not blocked and statement.startswith("DELETE FROM device_claim"):
+            blocked.append(True)
+            time.sleep(1.2)
+
+    engine = get_engine().sync_engine
+    event.listen(engine, "after_cursor_execute", block_after_the_claim_drop)
+    try:
+        resp = await put_link(client, 10, 6, link_body(1, "late-resume", attributes=("mtu",)))
+    finally:
+        event.remove(engine, "after_cursor_execute", block_after_the_claim_drop)
+    assert blocked
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    await _until_no_claim_rows()
+    assert await _claim_rows() == []
+    assert await scope_of(device_id) == ["description"]
+    assert await fences(1, 10) == (5, 5)
