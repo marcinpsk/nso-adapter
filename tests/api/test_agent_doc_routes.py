@@ -12,11 +12,32 @@ from fastapi.routing import iter_route_contexts
 from nso_adapter.main import create_app
 
 _INSTRUCTIONS = Path(__file__).resolve().parents[2] / ".github" / "copilot-instructions.md"
-_MENTION = re.compile(r"\b(GET|POST|PUT|PATCH|DELETE) +(/(?:api|devices)[A-Za-z0-9_{}/.-]*)")
+_METHOD = r"(?:GET|POST|PUT|PATCH|DELETE)"
+_MENTION = re.compile(rf"\b({_METHOD}(?:/{_METHOD})*) +(/(?:api|devices)[A-Za-z0-9_{{}}/.-]*)")
 
 
 def _template(path: str) -> str:
     return re.sub(r"\{[^}]*\}", "{}", path.rstrip("/"))
+
+
+def _named_endpoints(text: str) -> set[tuple[str, str]]:
+    # A bare /devices path is the shorthand for the /api/v1 resource.
+    return {
+        (method, _template(path if path.startswith("/api") else f"/api/v1{path}"))
+        for methods, path in _MENTION.findall(text)
+        for method in methods.split("/")
+    }
+
+
+def test_a_combined_mention_names_every_method():
+    text = "Use PUT/GET /api/v1/devices/{id}/scope, then POST/DELETE /devices/{id}/x and GET /devices for the list"
+    assert _named_endpoints(text) == {
+        ("PUT", "/api/v1/devices/{}/scope"),
+        ("GET", "/api/v1/devices/{}/scope"),
+        ("POST", "/api/v1/devices/{}/x"),
+        ("DELETE", "/api/v1/devices/{}/x"),
+        ("GET", "/api/v1/devices"),
+    }
 
 
 def test_every_endpoint_the_agent_instructions_name_exists():
@@ -25,8 +46,6 @@ def test_every_endpoint_the_agent_instructions_name_exists():
         for route in iter_route_contexts(create_app().routes)
         for method in route.methods
     }
-    mentions = _MENTION.findall(_INSTRUCTIONS.read_text(encoding="utf-8"))
-    assert mentions
-    # A bare /devices path is the shorthand for the /api/v1 resource.
-    named = {(method, _template(path if path.startswith("/api") else f"/api/v1{path}")) for method, path in mentions}
+    named = _named_endpoints(_INSTRUCTIONS.read_text(encoding="utf-8"))
+    assert named
     assert sorted(named - routes) == []
