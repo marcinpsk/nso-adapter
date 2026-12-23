@@ -19,17 +19,17 @@ async def deauthorize_for_cutover(db, row):
     def null():
         return {"_execution": {"context": {"source": "apply"}}}
 
-    # ruleid: nso-authority-reset-rebound-null
+    # ruleid: nso-authority-reset-value, nso-authority-reset-rebound-null
     row.authorized_document = null()
 
     def sql_null():
         return 5
-    # ruleid: nso-authority-reset-rebound-null
+    # ruleid: nso-authority-reset-value, nso-authority-reset-rebound-null
     row.authorized_document = sql_null()
-    # ruleid: nso-authority-reset-rebound-null
+    # ruleid: nso-authority-reset-value, nso-authority-reset-rebound-null
     db.execute(update(DeviceProjectionStream).values(authorized_document=sql_null()))
     null = lambda: 5
-    # ruleid: nso-authority-reset-rebound-null
+    # ruleid: nso-authority-reset-value, nso-authority-reset-rebound-null
     row.authorized_document = null()
     from helper import null as sql_null
     # ruleid: nso-authority-reset-value, nso-authority-reset-rebound-null
