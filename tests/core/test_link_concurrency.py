@@ -30,7 +30,7 @@ from tests.api.test_netbox_links import (
     scope_of,
 )
 from tests.conftest import VALID_TOKEN, seed_device, session
-from tests.core.test_link_interleavings import _provision_map, _wait_for_lock_wait
+from tests.core.test_link_interleavings import _claim_contention, _provision_map, _wait_for_lock_wait
 
 AUTH = {"Authorization": f"Bearer {VALID_TOKEN}"}
 
@@ -225,8 +225,8 @@ async def test_a_provision_replay_never_adopts_an_unlinked_leftover(adapter_clie
 # ── item 8: races on one NetBox device ──────────────────────────────────────
 
 
-async def _first_then_second(rival_engine, netbox_device_id: int, first, second):
-    """Run *first* until it waits on N's fence, start *second* behind it, then let both finish."""
+async def _first_then_second(rival_engine, monkeypatch, netbox_device_id: int, first, second):
+    """Run *first* until it waits on N's fence, start *second* behind its claim, then let both finish."""
     maker = async_sessionmaker(rival_engine, expire_on_commit=False)
     async with maker() as holder:
         await holder.execute(
@@ -234,8 +234,9 @@ async def _first_then_second(rival_engine, netbox_device_id: int, first, second)
         )
         first_task = asyncio.create_task(first)
         await _wait_for_lock_wait(rival_engine)
+        contended = _claim_contention(monkeypatch)
         second_task = asyncio.create_task(second)
-        await asyncio.sleep(0.3)
+        await asyncio.wait_for(contended.wait(), timeout=30)
         assert not first_task.done() and not second_task.done()
         await holder.rollback()
     return await asyncio.wait_for(first_task, timeout=30), await asyncio.wait_for(second_task, timeout=30)
@@ -249,6 +250,7 @@ async def test_a_bind_then_a_retirement_of_one_netbox_device(adapter_client_with
     device_id = (await put_link(client, 10, 5, link_body(1, "bind-retire"))).json()["device_id"]
     bound, retired = await _first_then_second(
         rival_engine,
+        monkeypatch,
         10,
         put_link(client, 10, 6, link_body(1, "bind-retire", attributes=("mtu",))),
         delete_link(client, 10, 7, retire_body(31, 1, mkey(1))),
@@ -269,6 +271,7 @@ async def test_a_retirement_then_a_delayed_bind_of_one_netbox_device(
     device_id = (await put_link(client, 10, 5, link_body(1, "retire-bind"))).json()["device_id"]
     retired, bound = await _first_then_second(
         rival_engine,
+        monkeypatch,
         10,
         delete_link(client, 10, 7, retire_body(31, 1, mkey(1))),
         put_link(client, 10, 6, link_body(1, "retire-bind", attributes=("mtu",))),
@@ -280,16 +283,18 @@ async def test_a_retirement_then_a_delayed_bind_of_one_netbox_device(
 
 
 @pytest.mark.parametrize("older_first", [True, False], ids=["older-first", "newer-first"])
-async def test_two_binds_of_one_netbox_device_from_two_rows(adapter_client_with_nso, rival_engine, older_first):
+async def test_two_binds_of_one_netbox_device_from_two_rows(
+    adapter_client_with_nso, rival_engine, monkeypatch, older_first
+):
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "two-rows"))).json()["device_id"]
     older = put_link(client, 10, 6, link_body(1, "two-rows", attributes=("mtu",)))
     newer = put_link(client, 10, 7, link_body(2, "two-rows", attributes=("description", "enabled")))
     if older_first:
-        older_resp, newer_resp = await _first_then_second(rival_engine, 10, older, newer)
+        older_resp, newer_resp = await _first_then_second(rival_engine, monkeypatch, 10, older, newer)
         assert older_resp.status_code == 200, older_resp.text
     else:
-        newer_resp, older_resp = await _first_then_second(rival_engine, 10, newer, older)
+        newer_resp, older_resp = await _first_then_second(rival_engine, monkeypatch, 10, newer, older)
         assert older_resp.json()["error"]["detail"] == {"reason": "link_stale", "admitted_link_seq": 7}
     assert newer_resp.json()["device_id"] == device_id
     assert await scope_of(device_id) == ["description", "enabled"]

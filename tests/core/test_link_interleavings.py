@@ -53,6 +53,23 @@ async def _wait_for_lock_wait(engine, timeout: float = 30.0, count: int = 1) -> 
     raise AssertionError("no backend reached the expected lock wait")
 
 
+def _claim_contention(monkeypatch) -> asyncio.Event:
+    """Return an event that is set once a link claim attempt finds the device claimed."""
+    import nso_adapter.core.link as link
+
+    real_acquire = link.acquire_claim_resolving
+    contended = asyncio.Event()
+
+    async def observed(*args, **kwargs):
+        reg = await real_acquire(*args, **kwargs)
+        if reg is None:
+            contended.set()
+        return reg
+
+    monkeypatch.setattr(link, "acquire_claim_resolving", observed)
+    return contended
+
+
 async def _provision_map(netbox_device_id: int, name: str, link_seq: int, attempt: uuid.UUID):
     """Run the provision mapping step; return the claimed registration (or the refusal)."""
     from nso_adapter.core.claim import ClaimRegistration
@@ -218,16 +235,17 @@ async def test_5_a_provision_mapping_waits_for_an_inflight_fenced_operation(adap
 # ── 9 ─────────────────────────────────────────────────────────────────────────
 
 
-async def test_9_a_rekey_link_waits_for_a_running_sync_then_rekeys(adapter_client_with_nso):
+async def test_9_a_rekey_link_waits_for_a_running_sync_then_rekeys(adapter_client_with_nso, monkeypatch):
     from nso_adapter.config import get_config
     from nso_adapter.core.claim import acquire_claim, release_claim
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "sync-paused"))).json()["device_id"]
     get_config().intent_claim_wait_seconds = 10.0
+    contended = _claim_contention(monkeypatch)
     sync = await acquire_claim(device_id, "job")
     rekey = asyncio.create_task(put_link(client, 10, 6, link_body(1, "sync-paused-rekeyed", expected=device_id)))
-    await asyncio.sleep(0.5)
+    await asyncio.wait_for(contended.wait(), timeout=30)
     assert not rekey.done()
     assert (await device_row(device_id)).nso_device_name == "sync-paused"
     await release_claim(sync)
