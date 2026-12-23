@@ -919,10 +919,10 @@ these two calls). The cancel call is best effort: when it fails or passes its bo
 answer is still `409 retry`, and a claim the release could not clear is cleared by the
 reaper (below).
 This worst case assumes a free pool connection for the cancel call and the claim release.
-All of these bounds assume that the database answers on an open connection. A connection
-that stops answering (for example a network partition) can hold a cancelled step until the
-TCP connection fails; the plugin then meets its client timeout, and the fences make its
-retry safe.
+All of these bounds assume that the database answers, on open connections and on the new
+connection that carries a driver's cancel request. When it does not (for example during a
+network partition), a cancelled step can wait until the TCP connection fails; the plugin
+then meets its client timeout, and the fences make its retry safe.
 The explicit cancel assumes direct database connections: a session-mode pooler keeps the
 process id and backend start time across client sessions. A long device history does not shorten this: no statement of the link
 transaction has its own statement bound beyond the family fences of a bind.
