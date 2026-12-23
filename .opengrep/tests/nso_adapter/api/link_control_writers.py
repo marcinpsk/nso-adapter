@@ -35,3 +35,8 @@ async def offboard_by_id(db, device):
 async def set_scope_is_defined_here(db, device, attributes):
     # ok: nso-link-control-writer
     return len(attributes)
+
+
+async def teardown_device(db, device):
+    # ruleid: nso-link-control-writer
+    await offboard_device(db, device)

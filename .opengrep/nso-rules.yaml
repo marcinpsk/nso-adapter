@@ -328,26 +328,38 @@ rules:
     severity: ERROR
     message: >-
       Only the link transaction in core/link.py replaces a device's scope, management addresses or NSO
-      identity, or offboards it; the claimed teardown_device is the one other offboard caller (#1930).
-      Direct ORM writes, getattr calls and stored references stay outside this rule.
+      identity, or offboards it (#1930). Direct ORM writes, getattr calls and stored references stay
+      outside this rule.
     paths:
       include: [nso_adapter/**]
-      exclude: [nso_adapter/core/link.py]
+      exclude: [nso_adapter/core/link.py, nso_adapter/core/onboarding.py]
     pattern-either:
-      - pattern: nso_adapter.core.onboarding.set_scope(...)
-      - pattern: nso_adapter.core.onboarding.rekey_device(...)
-      - pattern: nso_adapter.core.failover.upsert_failover_ips(...)
-      - pattern: set_scope(...)
-      - pattern: rekey_device(...)
-      - pattern: upsert_failover_ips(...)
-      - pattern: $OBJECT.set_scope(...)
-      - pattern: $OBJECT.rekey_device(...)
-      - pattern: $OBJECT.upsert_failover_ips(...)
+      - pattern-either: &link_control_writer_calls
+          - pattern: nso_adapter.core.onboarding.set_scope(...)
+          - pattern: nso_adapter.core.onboarding.rekey_device(...)
+          - pattern: nso_adapter.core.failover.upsert_failover_ips(...)
+          - pattern: set_scope(...)
+          - pattern: rekey_device(...)
+          - pattern: upsert_failover_ips(...)
+          - pattern: $OBJECT.set_scope(...)
+          - pattern: $OBJECT.rekey_device(...)
+          - pattern: $OBJECT.upsert_failover_ips(...)
+      - pattern-either: &link_offboard_calls
+          - pattern: nso_adapter.core.onboarding.offboard_device(...)
+          - pattern: offboard_device(...)
+          - pattern: $OBJECT.offboard_device(...)
+  - id: nso-link-control-writer-onboarding
+    languages: [python]
+    severity: ERROR
+    message: >-
+      In core/onboarding.py only the claimed teardown_device calls offboard_device; the other link
+      control writers run only in core/link.py (#1930).
+    paths:
+      include: [nso_adapter/core/onboarding.py]
+    pattern-either:
+      - pattern-either: *link_control_writer_calls
       - patterns:
-          - pattern-either:
-              - pattern: nso_adapter.core.onboarding.offboard_device(...)
-              - pattern: offboard_device(...)
-              - pattern: $OBJECT.offboard_device(...)
+          - pattern-either: *link_offboard_calls
           - pattern-not-inside: |
               async def teardown_device(...):
                   ...
