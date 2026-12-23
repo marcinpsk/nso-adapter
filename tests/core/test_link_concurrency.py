@@ -1031,6 +1031,15 @@ async def test_an_effect_that_resumes_after_the_budget_does_not_commit(adapter_c
     device_id = (await put_link(client, 10, 5, link_body(1, "late-resume"))).json()["device_id"]
     monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
     blocked: list[bool] = []
+    real_cancel = link._cancel_backend
+    cancels: list[int] = []
+
+    async def counted_cancel(pid, backend_start):
+        cancels.append(pid)
+        await real_cancel(pid, backend_start)
+
+    # No statement runs on the server, and a backend cancel could reach the next borrower of the connection.
+    monkeypatch.setattr(link, "_cancel_backend", counted_cancel)
 
     def block_after_the_claim_drop(_conn, _cursor, statement, *_rest):
         if not blocked and statement.startswith("DELETE FROM device_claim"):
@@ -1045,6 +1054,7 @@ async def test_an_effect_that_resumes_after_the_budget_does_not_commit(adapter_c
         event.remove(engine, "after_cursor_execute", block_after_the_claim_drop)
     assert blocked
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert cancels == []
     await _until_no_claim_rows()
     assert await _claim_rows() == []
     assert await scope_of(device_id) == ["description"]

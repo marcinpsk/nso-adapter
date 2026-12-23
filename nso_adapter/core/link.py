@@ -386,20 +386,19 @@ async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistratio
                 decided = await effect(db, claims)
                 if decided[1]:
                     await db.flush()  # the commit after the budget then sends only COMMIT
-                    if time.monotonic() >= deadline:  # resumed late, before the timeout callback ran
-                        raise TimeoutError
                 else:
                     await db.rollback()
-                return decided
             except (_Restart, ClaimLostError) as exc:
                 await db.rollback()
                 logger.info("link.pass_restarted", reason=type(exc).__name__)
+                return None
             except DBAPIError as exc:
                 await db.rollback()
                 sqlstate = getattr(exc.orig, "sqlstate", None)
                 if sqlstate not in _TRANSIENT_SQLSTATES:
                     raise
                 logger.info("link.pass_restarted", reason="transient", sqlstate=sqlstate)
+                return None
             except Exception:
                 await db.rollback()
                 raise
@@ -408,7 +407,10 @@ async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistratio
     if budget_spent:
         await _cancel_backend(backend.pid, backend.backend_start)
         raise LinkRetry("the link request used its whole budget")
-    return None
+    if decided[1] and time.monotonic() >= deadline:
+        # Resumed after the budget, before the timeout callback ran: no statement runs, so nothing to cancel.
+        raise _budget_spent()
+    return decided
 
 
 async def _cancel_backend(pid: int, backend_start: datetime) -> None:
