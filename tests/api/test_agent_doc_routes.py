@@ -12,7 +12,7 @@ from fastapi.routing import iter_route_contexts
 from nso_adapter.main import create_app
 
 _INSTRUCTIONS = Path(__file__).resolve().parents[2] / ".github" / "copilot-instructions.md"
-_METHOD = r"(?:GET|POST|PUT|PATCH|DELETE)"
+_METHOD = r"(?:GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)"
 _MENTION = re.compile(rf"\b({_METHOD}(?:/{_METHOD})*) +(/(?:api|devices)[A-Za-z0-9_{{}}/.-]*)")
 
 
@@ -30,8 +30,13 @@ def _named_endpoints(text: str) -> set[tuple[str, str]]:
 
 
 def test_a_combined_mention_names_every_method():
-    text = "Use PUT/GET /api/v1/devices/{id}/scope, then POST/DELETE /devices/{id}/x and GET /devices for the list"
+    text = (
+        "Use PUT/GET /api/v1/devices/{id}/scope, then POST/DELETE /devices/{id}/x and GET /devices for the list,"
+        " and PATCH/HEAD /api/v1/devices/{id}/y"
+    )
     assert _named_endpoints(text) == {
+        ("PATCH", "/api/v1/devices/{}/y"),
+        ("HEAD", "/api/v1/devices/{}/y"),
         ("PUT", "/api/v1/devices/{}/scope"),
         ("GET", "/api/v1/devices/{}/scope"),
         ("POST", "/api/v1/devices/{}/x"),
