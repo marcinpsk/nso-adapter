@@ -9,6 +9,7 @@ observed lock wait before it releases the other side.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import uuid
 
@@ -668,27 +669,73 @@ async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_n
 # ── review: a cancellation never strands a claim the request committed ──────
 
 
-async def test_a_cancel_after_the_claim_commit_releases_that_claim(adapter_client_with_nso, monkeypatch):
-    """The cancellation lands after the claim INSERT committed and before the acquisition returned."""
+async def _until_no_claim_rows(timeout_s: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not await _claim_rows():
+            return
+        await asyncio.sleep(0.05)
+
+
+async def test_a_request_cancelled_after_the_claim_commit_leaves_no_claim(adapter_client_with_nso, monkeypatch):
+    """The request is cancelled after the claim INSERT committed and before the attempt returned."""
     import nso_adapter.core.claim as claim
     import nso_adapter.core.link as link
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "cancel-after-commit"))).json()["device_id"]
     real_acquire = claim.acquire_claim
+    request_task: list[asyncio.Task] = []
 
     async def committed_then_cancelled(*args, **kwargs):
         reg = await real_acquire(*args, **kwargs)
-        asyncio.current_task().cancel()
-        await asyncio.sleep(0)
+        request_task[0].cancel()
+        await asyncio.sleep(0.2)
         return reg
 
     monkeypatch.setattr(claim, "acquire_claim", committed_then_cancelled)
     control = link.LinkControl(frozenset({"mtu"}), False, True, None, None)
     request = link.BindRequest(10, 6, 1, "nso-dev", "cancel-after-commit", device_id, control)
-    bind = asyncio.create_task(link.bind(request))
+    request_task.append(asyncio.create_task(link.bind(request)))
     with pytest.raises(asyncio.CancelledError):
-        await bind
+        await request_task[0]
+    await _until_no_claim_rows()
+    assert await _claim_rows() == []
+    assert await scope_of(device_id) == ["description"]
+
+
+async def test_a_claim_attempt_past_the_budget_is_left_to_finish_and_releases_its_claim(
+    adapter_client_with_nso, monkeypatch
+):
+    """The budget never cancels a claim attempt, because a cancelled attempt can leave its COMMIT in doubt."""
+    import nso_adapter.core.link as link
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "slow-attempt"))).json()["device_id"]
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    real_acquire = link.acquire_claim_resolving
+    cancelled: list[bool] = []
+    acquired = asyncio.Event()
+
+    async def slow_checkout_then_acquire(*args, **kwargs):
+        try:
+            await asyncio.sleep(2.0)
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+        reg = await real_acquire(*args, **kwargs)
+        acquired.set()
+        return reg
+
+    monkeypatch.setattr(link, "acquire_claim_resolving", slow_checkout_then_acquire)
+    started = time.monotonic()
+    resp = await put_link(client, 10, 6, link_body(1, "slow-attempt", attributes=("mtu",)))
+    elapsed = time.monotonic() - started
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert elapsed < 1.0 + 1.0
+    await asyncio.wait_for(acquired.wait(), timeout=10)
+    await _until_no_claim_rows()
+    assert cancelled == []
     assert await _claim_rows() == []
     assert await scope_of(device_id) == ["description"]
 
@@ -849,3 +896,111 @@ async def test_a_cancel_call_that_stalls_mid_statement_ends_within_its_bound_and
         )
     assert link._CANCEL_BOUND_S <= elapsed < link._CANCEL_BOUND_S + 2.0 + 1.0
     assert [record["reason"] for record in logs if record["event"] == "link.backend_cancel_failed"] == ["timeout"]
+
+
+@contextlib.contextmanager
+def _stall_once(engine, event_name: str, matches):
+    """Stall the next matching engine event once the yielded switch is armed."""
+    from sqlalchemy import event
+    from sqlalchemy.util import await_only
+
+    armed: list[bool] = []
+
+    def stall(*args):
+        if armed and matches(*args):
+            armed.clear()
+            await_only(asyncio.sleep(30))
+
+    event.listen(engine, event_name, stall)
+    try:
+        yield armed
+    finally:
+        event.remove(engine, event_name, stall)
+
+
+@pytest.mark.parametrize("cause", ["claim_lost", "stale_in_effect"])
+async def test_a_stalled_rollback_in_the_effect_answers_retry_within_the_budget(
+    adapter_client_with_nso, rival_engine, monkeypatch, cause
+):
+    """The pass restarts on a lost claim, or the effect finds a newer fence; its rollback stalls."""
+    import nso_adapter.core.link as link
+    from nso_adapter.store.db import get_engine
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "stalled-rollback"))).json()["device_id"]
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    real_acquire = link._acquire_claims
+    with _stall_once(get_engine().sync_engine, "rollback", lambda _conn: True) as armed:
+
+        async def acquire_then_interfere(*args):
+            held = await real_acquire(*args)
+            async with rival_engine.begin() as rival:
+                if cause == "claim_lost":
+                    await rival.execute(sa.delete(DeviceClaim).where(DeviceClaim.claim_token == held[0].token))
+                else:
+                    await rival.execute(
+                        sa.text(
+                            "UPDATE netbox_link SET link_seq = 9, last_op_kind = 'retire', last_op_id = '40', "
+                            "key_management = NULL WHERE netbox_device_id = 10"
+                        )
+                    )
+            armed.append(True)
+            return held
+
+        monkeypatch.setattr(link, "_acquire_claims", acquire_then_interfere)
+        request = asyncio.create_task(put_link(client, 10, 6, link_body(1, "stalled-rollback", attributes=("mtu",))))
+        answered = await _answered_within(request, 1.0 + 2.0 + 2.0)
+        resp = await asyncio.wait_for(request, timeout=60)
+    assert answered, "the request outlived its budget in a rollback of its effect"
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    await _until_no_claim_rows()
+    assert await _claim_rows() == []
+    assert await scope_of(device_id) == ["description"]
+
+
+async def test_a_stalled_fence_flush_of_a_claimless_bind_answers_retry_within_the_budget(
+    adapter_client_with_nso, monkeypatch
+):
+    """A first bind holds no claim, so no statement after the fence advance flushes it before the commit."""
+    import nso_adapter.core.link as link
+    from nso_adapter.store.db import get_engine
+
+    client = adapter_client_with_nso
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    with _stall_once(
+        get_engine().sync_engine,
+        "before_cursor_execute",
+        lambda _conn, _cursor, statement, *_rest: statement.startswith("UPDATE link_head"),
+    ) as armed:
+        armed.append(True)
+        request = asyncio.create_task(put_link(client, 10, 5, link_body(1, "claimless-flush")))
+        answered = await _answered_within(request, 1.0 + 2.0 + 2.0)
+        resp = await asyncio.wait_for(request, timeout=60)
+    assert answered, "the request outlived its budget in the flush before its commit"
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert await owner_of(10) is None
+    assert await fences(1, 10) == (None, None)
+
+
+async def test_every_step_spends_one_shared_budget(adapter_client_with_nso, rival_engine, monkeypatch):
+    """The replay read waits 2 s of a 3 s budget and discovery stalls: a budget per step would answer after 5 s."""
+    import nso_adapter.core.link as link
+
+    client = adapter_client_with_nso
+    (await put_link(client, 10, 5, link_body(1, "shared-budget"))).json()
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 3.0)
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as replay_holder, maker() as discovery_holder:
+        await replay_holder.execute(sa.text("LOCK TABLE netbox_link IN ACCESS EXCLUSIVE MODE"))
+        await discovery_holder.execute(sa.text("LOCK TABLE devices IN ACCESS EXCLUSIVE MODE"))
+        started = time.monotonic()
+        request = asyncio.create_task(put_link(client, 10, 6, link_body(1, "shared-budget", attributes=("mtu",))))
+        await asyncio.sleep(2.0)
+        await replay_holder.rollback()
+        answered = await _answered_within(request, 1.8)
+        elapsed = time.monotonic() - started
+        await discovery_holder.rollback()
+    resp = await asyncio.wait_for(request, timeout=30)
+    assert answered, f"the request answered only after {elapsed:.1f} s"
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert await fences(1, 10) == (5, 5)

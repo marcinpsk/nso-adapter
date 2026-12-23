@@ -95,6 +95,8 @@ RETIREMENT_CLAIM_WAIT_S = 1.0
 #: Lock timeout, deadlock and statement timeout: the pass ended with nothing written.
 _TRANSIENT_SQLSTATES = frozenset({"55P03", "40P01", "57014"})
 _IDENTITY_CONSTRAINT = "uq_device_nso_identity"
+#: Claim attempts a request stopped waiting for, and the releases they started; held so they finish.
+_LEFT_RUNNING: set[asyncio.Future] = set()
 
 
 @dataclass(frozen=True)
@@ -208,36 +210,34 @@ def _remaining_ms(deadline: float) -> int:
     return max(1, int((deadline - time.monotonic()) * 1000))
 
 
+def _budget_spent() -> LinkRetry:
+    logger.warning("link.budget_exhausted", budget_s=LINK_REQUEST_BUDGET_S)
+    return LinkRetry("the link request used its whole budget")
+
+
 @asynccontextmanager
 async def _within_budget(deadline: float) -> AsyncIterator[None]:
-    """Run one step before the effect within what is left of the request budget; at the budget answer retry."""
+    """Run one read before the effect within what is left of the request budget; at the budget answer retry."""
     try:
         async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
             yield
     except TimeoutError as exc:
-        logger.warning("link.budget_exhausted", budget_s=LINK_REQUEST_BUDGET_S)
-        raise LinkRetry("the link request used its whole budget") from exc
+        raise _budget_spent() from exc
 
 
 async def _acquire_claims(
     device_ids: frozenset[int], claim_deadline: float, deadline: float
 ) -> list[ClaimRegistration]:
-    """Take every claim in ascending device id within the claim wait; release them outside the budget."""
+    """Take every claim in ascending device id within the claim wait and the request budget."""
     held: list[ClaimRegistration] = []
     try:
-        async with _within_budget(deadline):
-            for device_id in sorted(device_ids):
-                while True:
-                    # A cancellation after the claim COMMIT registers that claim here, so the release finds it.
-                    pending = ClaimRegistration()
-                    held.append(pending)
-                    reg = await acquire_claim_resolving(
-                        device_id, "link", lock_timeout_ms=_remaining_ms(claim_deadline), adopt=pending
-                    )
-                    held.pop()
-                    if reg is not None:
-                        held.append(reg)
-                        break
+        for device_id in sorted(device_ids):
+            while True:
+                reg = await _attempt_claim(device_id, claim_deadline, deadline)
+                if reg is not None:
+                    held.append(reg)
+                    break
+                async with _within_budget(deadline):
                     if not await _device_exists(device_id):
                         raise _Gone
                     if time.monotonic() >= claim_deadline:
@@ -248,6 +248,42 @@ async def _acquire_claims(
         await _release(held)
         raise
     return held
+
+
+async def _attempt_claim(device_id: int, claim_deadline: float, deadline: float) -> ClaimRegistration | None:
+    """Run one claim attempt; at the budget or on a cancellation stop waiting, but never cancel the attempt.
+
+    A cancelled attempt can leave its COMMIT in doubt. An attempt left running releases the claim it takes.
+    """
+    attempt = asyncio.create_task(
+        acquire_claim_resolving(device_id, "link", lock_timeout_ms=_remaining_ms(claim_deadline))
+    )
+    try:
+        await asyncio.wait({attempt}, timeout=max(0.0, deadline - time.monotonic()))
+    except BaseException:
+        _release_when_done(attempt)
+        raise
+    if not attempt.done():
+        _release_when_done(attempt)
+        raise _budget_spent()
+    return attempt.result()
+
+
+def _release_when_done(attempt: asyncio.Future) -> None:
+    def finished(done: asyncio.Future) -> None:
+        _LEFT_RUNNING.discard(done)
+        if done.cancelled():
+            return
+        if (exc := done.exception()) is not None:
+            logger.warning("link.claim_attempt_left_running_failed", error=type(exc).__name__)
+            return
+        if (reg := done.result()) is not None:
+            release = asyncio.create_task(_release([reg]))
+            _LEFT_RUNNING.add(release)
+            release.add_done_callback(_LEFT_RUNNING.discard)
+
+    _LEFT_RUNNING.add(attempt)
+    attempt.add_done_callback(finished)
 
 
 async def _device_exists(device_id: int) -> bool:
@@ -330,8 +366,6 @@ async def _run_passes(effect, discover, claim_wait_s: float, deadline: float) ->
                         await db.commit()
                         claims_open = False
                         logger.info("link.committed", outcome=answer["outcome"])
-                    else:
-                        await db.rollback()
                     return answer
         finally:
             if claims_open:
@@ -348,18 +382,24 @@ async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistratio
     budget_spent = False
     try:
         async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
-            return await effect(db, claims)
+            try:
+                decided = await effect(db, claims)
+                if decided[1]:
+                    await db.flush()  # the commit after the budget then sends only COMMIT
+                else:
+                    await db.rollback()
+                return decided
+            except (_Restart, ClaimLostError) as exc:
+                await db.rollback()
+                logger.info("link.pass_restarted", reason=type(exc).__name__)
+            except DBAPIError as exc:
+                await db.rollback()
+                sqlstate = getattr(exc.orig, "sqlstate", None)
+                if sqlstate not in _TRANSIENT_SQLSTATES:
+                    raise
+                logger.info("link.pass_restarted", reason="transient", sqlstate=sqlstate)
     except TimeoutError:
         budget_spent = True
-    except (_Restart, ClaimLostError) as exc:
-        await db.rollback()
-        logger.info("link.pass_restarted", reason=type(exc).__name__)
-    except DBAPIError as exc:
-        await db.rollback()
-        sqlstate = getattr(exc.orig, "sqlstate", None)
-        if sqlstate not in _TRANSIENT_SQLSTATES:
-            raise
-        logger.info("link.pass_restarted", reason="transient", sqlstate=sqlstate)
     if budget_spent:
         await _cancel_backend(backend.pid, backend.backend_start)
         raise LinkRetry("the link request used its whole budget")
