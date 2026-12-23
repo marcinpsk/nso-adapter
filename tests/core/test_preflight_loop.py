@@ -614,9 +614,9 @@ async def test_preflight_sends_only_dry_runs(adapter_client, monkeypatch):
 
 
 async def test_the_row_lock_probe_ignores_catalog_locks(store_engine):
-    # Autovacuum holds a pg_class row lock in the clone while it writes table statistics.
+    # Autovacuum holds catalog row locks in the clone; COMMENT holds one on pg_description until rollback.
     async with session() as holder:
-        await holder.execute(text("LOCK TABLE pg_catalog.pg_class IN ROW EXCLUSIVE MODE"))
+        await holder.execute(text("COMMENT ON TABLE devices IS 'probe'"))
         async with session() as probe:
             assert await other_backend_row_locks(probe) == []
         await holder.execute(text("LOCK TABLE devices IN ROW EXCLUSIVE MODE"))
