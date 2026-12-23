@@ -41,6 +41,7 @@ async def _wait_for_lock_wait(engine, timeout: float = 30.0, count: int = 1) -> 
     deadline = time.monotonic() + timeout
     async with engine.connect() as probe:
         while time.monotonic() < deadline:
+            await probe.rollback()  # pg_stat_activity is a snapshot per transaction
             waiting = await probe.scalar(
                 sa.text(
                     "SELECT count(*) FROM pg_stat_activity "
@@ -505,3 +506,28 @@ async def test_a_retirement_whose_owner_keeps_moving_answers_retry(adapter_clien
     assert resp.status_code == 409
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
     assert await device_row(device_id) is not None
+
+
+# ── harness ───────────────────────────────────────────────────────────────────
+
+
+async def test_the_lock_wait_probe_sees_a_wait_that_starts_after_its_first_poll(rival_engine):
+    polled = asyncio.Event()
+
+    def observe_poll(_conn, _cursor, statement, *_args):
+        if "pg_stat_activity" in statement:
+            polled.set()
+
+    sa.event.listen(rival_engine.sync_engine, "after_cursor_execute", observe_poll)
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as holder, maker() as waiter:
+        await holder.execute(sa.text("SELECT pg_advisory_xact_lock(1930)"))
+        probe = asyncio.create_task(_wait_for_lock_wait(rival_engine, timeout=5.0))
+        await asyncio.wait_for(polled.wait(), timeout=5)
+        blocked = asyncio.create_task(waiter.execute(sa.text("SELECT pg_advisory_xact_lock(1930)")))
+        try:
+            await asyncio.wait_for(probe, timeout=10)
+        finally:
+            await holder.rollback()
+            await blocked
+            await waiter.rollback()
