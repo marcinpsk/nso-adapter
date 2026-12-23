@@ -918,21 +918,37 @@ def _stall_once(engine, event_name: str, matches):
         event.remove(engine, event_name, stall)
 
 
-@pytest.mark.parametrize("cause", ["claim_lost", "stale_in_effect", "admission_exhausted"])
+@pytest.mark.parametrize("cause", ["claim_lost", "stale_in_effect", "admission_exhausted", "lock_timeout"])
 async def test_a_stalled_rollback_in_the_effect_answers_retry_within_the_budget(
     adapter_client_with_nso, rival_engine, monkeypatch, cause
 ):
-    """The pass restarts, the effect finds a newer fence, or the sync admission fails; then the rollback stalls."""
+    """The pass restarts, meets a lock timeout or a newer fence, or the sync admission fails; the rollback stalls."""
     import nso_adapter.core.jobs as jobs
     import nso_adapter.core.link as link
-    from nso_adapter.store.db import get_engine
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "stalled-rollback"))).json()["device_id"]
     monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
     if cause == "admission_exhausted":
         monkeypatch.setattr(jobs, "_ADMISSION_RETRIES", 0)
+    monkeypatch.setattr(link, "_LINK_LOCK_TIMEOUT_MS", 200)
     real_acquire = link._acquire_claims
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as fence_holder:
+        if cause == "lock_timeout":
+            await fence_holder.execute(sa.text("SELECT 1 FROM link_head WHERE management_key = 1 FOR UPDATE"))
+        answered, resp = await _stalled_rollback_request(client, link, real_acquire, rival_engine, monkeypatch, cause)
+        await fence_holder.rollback()
+    assert answered, "the request outlived its budget in a rollback of its effect"
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    await _until_no_claim_rows()
+    assert await _claim_rows() == []
+    assert await scope_of(device_id) == ["description"]
+
+
+async def _stalled_rollback_request(client, link, real_acquire, rival_engine, monkeypatch, cause):
+    from nso_adapter.store.db import get_engine
+
     with _stall_once(get_engine().sync_engine, "rollback", lambda _conn: True) as armed:
 
         async def acquire_then_interfere(*args):
@@ -953,12 +969,7 @@ async def test_a_stalled_rollback_in_the_effect_answers_retry_within_the_budget(
         monkeypatch.setattr(link, "_acquire_claims", acquire_then_interfere)
         request = asyncio.create_task(put_link(client, 10, 6, link_body(1, "stalled-rollback", attributes=("mtu",))))
         answered = await _answered_within(request, 1.0 + 2.0 + 2.0)
-        resp = await asyncio.wait_for(request, timeout=60)
-    assert answered, "the request outlived its budget in a rollback of its effect"
-    assert resp.json()["error"]["detail"] == {"reason": "retry"}
-    await _until_no_claim_rows()
-    assert await _claim_rows() == []
-    assert await scope_of(device_id) == ["description"]
+        return answered, await asyncio.wait_for(request, timeout=60)
 
 
 async def test_a_stalled_fence_flush_of_a_claimless_bind_answers_retry_within_the_budget(
