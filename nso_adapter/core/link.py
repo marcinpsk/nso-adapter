@@ -211,7 +211,13 @@ async def _acquire_claims(device_ids: frozenset[int], deadline: float) -> list[C
     try:
         for device_id in sorted(device_ids):
             while True:
-                reg = await acquire_claim_resolving(device_id, "link", lock_timeout_ms=_remaining_ms(deadline))
+                # A cancellation after the claim COMMIT registers that claim here, so the release below finds it.
+                pending = ClaimRegistration()
+                held.append(pending)
+                reg = await acquire_claim_resolving(
+                    device_id, "link", lock_timeout_ms=_remaining_ms(deadline), adopt=pending
+                )
+                held.pop()
                 if reg is not None:
                     held.append(reg)
                     break

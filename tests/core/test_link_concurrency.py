@@ -663,3 +663,31 @@ async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_n
     assert [record["reason"] for record in failed] == [expected_reason[failure]]
     assert await _claim_rows() == []
     assert await scope_of(device_id) == ["description"]
+
+
+# ── review: a cancellation never strands a claim the request committed ──────
+
+
+async def test_a_cancel_after_the_claim_commit_releases_that_claim(adapter_client_with_nso, monkeypatch):
+    """The cancellation lands after the claim INSERT committed and before the acquisition returned."""
+    import nso_adapter.core.claim as claim
+    import nso_adapter.core.link as link
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "cancel-after-commit"))).json()["device_id"]
+    real_acquire = claim.acquire_claim
+
+    async def committed_then_cancelled(*args, **kwargs):
+        reg = await real_acquire(*args, **kwargs)
+        asyncio.current_task().cancel()
+        await asyncio.sleep(0)
+        return reg
+
+    monkeypatch.setattr(claim, "acquire_claim", committed_then_cancelled)
+    control = link.LinkControl(frozenset({"mtu"}), False, True, None, None)
+    request = link.BindRequest(10, 6, 1, "nso-dev", "cancel-after-commit", device_id, control)
+    bind = asyncio.create_task(link.bind(request))
+    with pytest.raises(asyncio.CancelledError):
+        await bind
+    assert await _claim_rows() == []
+    assert await scope_of(device_id) == ["description"]
