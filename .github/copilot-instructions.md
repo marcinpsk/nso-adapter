@@ -168,8 +168,10 @@ parallel names (`adapter_bearer_token`, `api_token`, `bearer_token`, etc.).
   Retry and abandon check only the blocked generation barrier and may return `202`
   while unrelated queued or running jobs coexist.
 - Device ID = integer PK in the adapter DB, **not** the NSO device name.
-- `PATCH /devices/{id}` re-keys mapping (changing `nso_device_name` or
-  `nso_instance`); interface state is cleared, job history retained.
+- `PUT /api/v1/netbox-devices/{id}/link` re-keys the mapping (a new `nso_device_name` or
+  `nso_instance`) in the fenced link transaction; the read mirrors and the scope are cleared.
+  It is not a partial update: see "Link" in `docs/api-contract.md` for the required
+  `X-Link-Seq` header, the full request body and the identity ownership rules.
 
 ## Coding Conventions
 
