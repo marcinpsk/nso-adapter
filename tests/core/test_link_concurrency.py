@@ -800,3 +800,52 @@ async def test_a_stalled_connection_checkout_of_the_effect_answers_retry_within_
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
     assert await _claim_rows() == []
     assert await scope_of(device_id) == ["description"]
+
+
+async def test_a_cancel_call_that_stalls_mid_statement_ends_within_its_bound_and_the_driver_close(
+    adapter_client_with_nso, rival_engine, monkeypatch
+):
+    """The cancel statement still runs at its bound and the driver's cancel request is lost.
+
+    The cancel invalidates the connection, so the close is the driver's 2 s close, not a rollback.
+    """
+    import contextlib
+    from datetime import UTC, datetime
+
+    import asyncpg.connect_utils
+    from structlog.testing import capture_logs
+
+    import nso_adapter.core.link as link
+
+    async def lost_cancel_request(**_kwargs):
+        return None
+
+    real_session = link.session
+
+    @contextlib.asynccontextmanager
+    async def stalled_statement():
+        async with real_session() as db:
+            real_scalar = db.scalar
+
+            async def stalled(*args, **kwargs):
+                await real_scalar(sa.text("SELECT pg_sleep(10)"))
+                return await real_scalar(*args, **kwargs)
+
+            db.scalar = stalled
+            yield db
+
+    monkeypatch.setattr(asyncpg.connect_utils, "_cancel", lost_cancel_request)
+    monkeypatch.setattr(link, "session", stalled_statement)
+    started = time.monotonic()
+    with capture_logs() as logs:
+        await link._cancel_backend(0, datetime.now(UTC))
+    elapsed = time.monotonic() - started
+    async with rival_engine.connect() as probe:
+        await probe.execute(
+            sa.text(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND query = 'SELECT pg_sleep(10)'"
+            )
+        )
+    assert link._CANCEL_BOUND_S <= elapsed < link._CANCEL_BOUND_S + 2.0 + 1.0
+    assert [record["reason"] for record in logs if record["event"] == "link.backend_cancel_failed"] == ["timeout"]
