@@ -16,14 +16,17 @@ with a bounded wait; then ``link_head``, ``netbox_link``, the family fences, the
 scope, settings and addresses, and job admission last. The claims are released inside the
 effect transaction. A pass whose targets moved outside the held claims rolls back, releases
 every claim and starts again. A replay or a stale request is answered from a lock-free read
-before any claim, and one request never spends more than ``LINK_REQUEST_BUDGET_S`` before
-its commit: at the budget the effect is cancelled, and its backend is cancelled explicitly.
+before any claim, and one request never spends more than ``LINK_REQUEST_BUDGET_S`` from that
+read to its commit: at the budget the step in progress is cancelled, and the backend of a
+cancelled effect is cancelled explicitly.
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from ipaddress import IPv4Address, IPv6Address
@@ -205,28 +208,42 @@ def _remaining_ms(deadline: float) -> int:
     return max(1, int((deadline - time.monotonic()) * 1000))
 
 
-async def _acquire_claims(device_ids: frozenset[int], deadline: float) -> list[ClaimRegistration]:
-    """Take every claim in ascending device id, each within what is left of one budget."""
+@asynccontextmanager
+async def _within_budget(deadline: float) -> AsyncIterator[None]:
+    """Run one step before the effect within what is left of the request budget; at the budget answer retry."""
+    try:
+        async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+            yield
+    except TimeoutError as exc:
+        logger.warning("link.budget_exhausted", budget_s=LINK_REQUEST_BUDGET_S)
+        raise LinkRetry("the link request used its whole budget") from exc
+
+
+async def _acquire_claims(
+    device_ids: frozenset[int], claim_deadline: float, deadline: float
+) -> list[ClaimRegistration]:
+    """Take every claim in ascending device id within the claim wait; release them outside the budget."""
     held: list[ClaimRegistration] = []
     try:
-        for device_id in sorted(device_ids):
-            while True:
-                # A cancellation after the claim COMMIT registers that claim here, so the release below finds it.
-                pending = ClaimRegistration()
-                held.append(pending)
-                reg = await acquire_claim_resolving(
-                    device_id, "link", lock_timeout_ms=_remaining_ms(deadline), adopt=pending
-                )
-                held.pop()
-                if reg is not None:
-                    held.append(reg)
-                    break
-                if not await _device_exists(device_id):
-                    raise _Gone
-                if time.monotonic() >= deadline:
-                    logger.warning("link.claim_timeout", device_id=device_id)
-                    raise LinkBusy(f"device {device_id} is claimed by another operation")
-                await asyncio.sleep(min(CLAIM_WAIT_POLL_INTERVAL_S, max(0.0, deadline - time.monotonic())))
+        async with _within_budget(deadline):
+            for device_id in sorted(device_ids):
+                while True:
+                    # A cancellation after the claim COMMIT registers that claim here, so the release finds it.
+                    pending = ClaimRegistration()
+                    held.append(pending)
+                    reg = await acquire_claim_resolving(
+                        device_id, "link", lock_timeout_ms=_remaining_ms(claim_deadline), adopt=pending
+                    )
+                    held.pop()
+                    if reg is not None:
+                        held.append(reg)
+                        break
+                    if not await _device_exists(device_id):
+                        raise _Gone
+                    if time.monotonic() >= claim_deadline:
+                        logger.warning("link.claim_timeout", device_id=device_id)
+                        raise LinkBusy(f"device {device_id} is claimed by another operation")
+                    await asyncio.sleep(min(CLAIM_WAIT_POLL_INTERVAL_S, max(0.0, claim_deadline - time.monotonic())))
     except BaseException:
         await _release(held)
         raise
@@ -266,12 +283,14 @@ async def _lock_devices(db: AsyncSession, device_ids: frozenset[int]) -> None:
     await db.execute(select(Device.id).where(Device.id.in_(device_ids)).order_by(Device.id).with_for_update())
 
 
-async def _early_answer(seq: int, op: LinkOp, management_key: int | None, netbox_device_id: int) -> Any:
+async def _early_answer(
+    seq: int, op: LinkOp, management_key: int | None, netbox_device_id: int, deadline: float
+) -> Any:
     """Answer a replay or a stale request from a lock-free read, before any claim; None admits.
 
     Replay is detected on the management row's fence when the operation names one, else on N's.
     """
-    async with session() as db:
+    async with _within_budget(deadline), session() as db:
         link = await db.get(NetboxLink, netbox_device_id)
         head = await db.get(LinkHead, management_key) if management_key is not None else None
         primary = head if management_key is not None else link
@@ -285,20 +304,19 @@ async def _early_answer(seq: int, op: LinkOp, management_key: int | None, netbox
     return answer
 
 
-async def _run_passes(effect, discover, claim_wait_s: float) -> Any:
+async def _run_passes(effect, discover, claim_wait_s: float, deadline: float) -> Any:
     """Run discovery, claims and the effect transaction until a pass completes, within one budget.
 
-    The effect runs up to its commit under the request budget; a cancellation there is provably
+    Every step up to the commit runs under the request budget; a cancellation there is provably
     not committed. The commit and the claim releases run outside it.
     """
-    deadline = time.monotonic() + LINK_REQUEST_BUDGET_S
     claim_deadline = min(deadline, time.monotonic() + claim_wait_s)
     for _ in range(_PASSES):
-        async with session() as db:
+        async with _within_budget(deadline), session() as db:
             planned = await discover(db)
             await db.rollback()
         try:
-            claims = await _acquire_claims(planned.claim_ids, claim_deadline)
+            claims = await _acquire_claims(planned.claim_ids, claim_deadline, deadline)
         except _Gone:
             logger.info("link.pass_restarted", reason="device_gone")
             continue
@@ -323,9 +341,10 @@ async def _run_passes(effect, discover, claim_wait_s: float) -> Any:
 
 async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistration], deadline: float) -> Any:
     """Return ``(answer, write)``, or None when the pass must restart with nothing written."""
-    backend = (
-        await db.execute(text("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()"))
-    ).one()
+    async with _within_budget(deadline):
+        backend = (
+            await db.execute(text("SELECT pid, backend_start FROM pg_stat_activity WHERE pid = pg_backend_pid()"))
+        ).one()
     budget_spent = False
     try:
         async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
@@ -394,7 +413,8 @@ async def bind(request: BindRequest) -> dict[str, Any] | Stale:
         AdmissionExhausted: the sync could not be admitted.
 
     """
-    early = await _early_answer(request.seq, request.op, request.management_key, request.netbox_device_id)
+    deadline = time.monotonic() + LINK_REQUEST_BUDGET_S
+    early = await _early_answer(request.seq, request.op, request.management_key, request.netbox_device_id, deadline)
     if early is not None:
         return early
 
@@ -404,7 +424,7 @@ async def bind(request: BindRequest) -> dict[str, Any] | Stale:
     async def effect(db: AsyncSession, claims: list[ClaimRegistration]):
         return await _bind_effect(db, request, claims)
 
-    return await _run_passes(effect, discover, get_config().intent_claim_wait_seconds)
+    return await _run_passes(effect, discover, get_config().intent_claim_wait_seconds, deadline)
 
 
 async def _bind_effect(
@@ -574,7 +594,8 @@ async def retire(request: RetireRequest) -> dict[str, Any] | Stale:
         LinkRetry: the owner kept moving, or a lock wait timed out.
 
     """
-    early = await _early_answer(request.seq, request.op, request.management_key, request.netbox_device_id)
+    deadline = time.monotonic() + LINK_REQUEST_BUDGET_S
+    early = await _early_answer(request.seq, request.op, request.management_key, request.netbox_device_id, deadline)
     if early is not None:
         return early
 
@@ -584,7 +605,7 @@ async def retire(request: RetireRequest) -> dict[str, Any] | Stale:
     async def effect(db: AsyncSession, claims: list[ClaimRegistration]):
         return await _retire_effect(db, request, claims)
 
-    return await _run_passes(effect, discover, RETIREMENT_CLAIM_WAIT_S)
+    return await _run_passes(effect, discover, RETIREMENT_CLAIM_WAIT_S, deadline)
 
 
 async def _retire_effect(

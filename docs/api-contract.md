@@ -898,22 +898,26 @@ answers a replay (the stored answer) or a stale request (`link_stale`). Fences o
 and a stored answer never changes for its sequence, so that answer holds; it writes nothing
 and waits for no claim.
 
-**Duration.** One request spends at most **20 s** before its commit: the claim wait (the
-intent-claim wait, 5 s by default, for a bind; about 1 s for a retirement), every pass and
-every lock wait count against this one budget. When the budget runs out before the commit,
-the adapter cancels the transaction, then cancels its database backend explicitly
-(`pg_cancel_backend`), so the backend ends at once even when the driver's own cancel
-request is lost. The transaction rolls back, the claims are released and the answer is
-`409 retry`. After the budget come only the driver's close of the cancelled connection (at
-most 2 s), that one cancel call, the claim release, which waits at most 6 s for its claim
-row lock, and the commit of a completed request. The cancel call is bounded at 2 s, but the
+**Duration.** One request spends at most **20 s** before its commit: the replay read,
+discovery, the claim wait (the intent-claim wait, 5 s by default, for a bind; about 1 s for a
+retirement), every pass, every lock wait and every connection checkout count against this
+one budget. When the budget runs out in the transaction, the adapter cancels the
+transaction, then cancels its database backend explicitly (`pg_cancel_backend`), so the
+backend ends at once even when the driver's own cancel request is lost. When it runs out in
+an earlier step, that step is cancelled; a claim acquisition cut there is read back by its
+token and released when it committed. Either way nothing is written, the claims are
+released and the answer is `409 retry`. After the budget come only the driver's close of
+the cancelled connection (at most 2 s), that one cancel call or claim read-back, the claim
+release, which waits at most 6 s for its claim row lock, and the commit of a completed
+request. The cancel call is bounded at 2 s, but the
 driver's close of a stalled cancel connection can add another 2 s, so it takes at most 4 s.
 So one request takes at most 20 s + 2 s + 4 s + 6 s = 32 s plus one commit. A client must
 set its timeout for the link and the retirement calls above this (the plugin uses 40 s for
 these two calls). The cancel call is best effort: when it fails or passes its bound, the
 answer is still `409 retry`, and a claim the release could not clear is cleared by the
 reaper (below).
-This worst case assumes a free pool connection for the cancel call and the claim release.
+This worst case assumes a free pool connection for the cancel call, the claim read-back
+and the claim release.
 The explicit cancel assumes direct database connections: a session-mode pooler keeps the
 process id and backend start time across client sessions. A long device history does not shorten this: no statement of the link
 transaction has its own statement bound beyond the family fences of a bind.

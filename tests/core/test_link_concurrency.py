@@ -129,10 +129,10 @@ async def test_a_replay_and_a_stale_bind_answer_at_once_while_the_device_is_clai
     claim_attempts = 0
     real_acquire = link._acquire_claims
 
-    async def counted(device_ids, deadline):
+    async def counted(*args):
         nonlocal claim_attempts
         claim_attempts += 1
-        return await real_acquire(device_ids, deadline)
+        return await real_acquire(*args)
 
     monkeypatch.setattr(link, "_acquire_claims", counted)
     get_config().intent_claim_wait_seconds = 10.0
@@ -689,5 +689,114 @@ async def test_a_cancel_after_the_claim_commit_releases_that_claim(adapter_clien
     bind = asyncio.create_task(link.bind(request))
     with pytest.raises(asyncio.CancelledError):
         await bind
+    assert await _claim_rows() == []
+    assert await scope_of(device_id) == ["description"]
+
+
+# ── review: the request budget covers every step before the commit ─────────
+
+
+async def _answered_within(request: asyncio.Task, bound_s: float) -> bool:
+    done, _pending = await asyncio.wait({request}, timeout=bound_s)
+    return request in done
+
+
+@pytest.mark.parametrize("operation", ["bind", "retire"])
+@pytest.mark.parametrize("table", ["netbox_link", "devices"], ids=["replay-read", "discovery"])
+async def test_a_stalled_read_before_the_claims_answers_retry_within_the_budget(
+    adapter_client_with_nso, rival_engine, monkeypatch, operation, table
+):
+    import nso_adapter.core.link as link
+
+    client = adapter_client_with_nso
+    (await put_link(client, 10, 5, link_body(1, "stalled-read"))).json()
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    if operation == "bind":
+        send = put_link(client, 10, 6, link_body(1, "stalled-read", attributes=("mtu",)))
+    else:
+        send = delete_link(client, 10, 6, retire_body(31, 1, mkey(1)))
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    async with maker() as holder:
+        await holder.execute(sa.text(f"LOCK TABLE {table} IN ACCESS EXCLUSIVE MODE"))
+        request = asyncio.create_task(send)
+        answered = await _answered_within(request, 1.0 + 2.0 + 2.0)
+        await holder.rollback()
+    resp = await asyncio.wait_for(request, timeout=30)
+    assert answered, "the request outlived its budget behind a stalled read"
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert await _claim_rows() == []
+    assert await fences(1, 10) == (5, 5)
+
+
+async def test_a_stalled_claim_wait_answers_retry_within_the_budget(adapter_client_with_nso, rival_engine, monkeypatch):
+    """The device is claimed, and the existence check of the claim wait stalls behind a table lock."""
+    import nso_adapter.core.link as link
+    from nso_adapter.config import get_config
+    from nso_adapter.core.claim import acquire_claim, release_claim
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "stalled-claim"))).json()["device_id"]
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    get_config().intent_claim_wait_seconds = 10.0
+    real_acquire = link.acquire_claim_resolving
+    maker = async_sessionmaker(rival_engine, expire_on_commit=False)
+    sync = await acquire_claim(device_id, "job")
+    async with maker() as holder:
+
+        async def contended_then_stalled(*args, **kwargs):
+            reg = await real_acquire(*args, **kwargs)
+            if reg is None:
+                await holder.execute(sa.text("LOCK TABLE devices IN ACCESS EXCLUSIVE MODE"))
+            return reg
+
+        monkeypatch.setattr(link, "acquire_claim_resolving", contended_then_stalled)
+        request = asyncio.create_task(put_link(client, 10, 6, link_body(1, "stalled-claim", attributes=("mtu",))))
+        answered = await _answered_within(request, 1.0 + 2.0 + 2.0)
+        await holder.rollback()
+    resp = await asyncio.wait_for(request, timeout=30)
+    await release_claim(sync)
+    assert answered, "the request outlived its budget in the claim wait"
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
+    assert await _claim_rows() == []
+    assert await scope_of(device_id) == ["description"]
+
+
+async def test_a_stalled_connection_checkout_of_the_effect_answers_retry_within_the_budget(
+    adapter_client_with_nso, monkeypatch
+):
+    """The claims are held, and the pool checkout of the effect transaction does not return."""
+    from sqlalchemy import event
+    from sqlalchemy.util import await_only
+
+    import nso_adapter.core.link as link
+    from nso_adapter.store.db import get_engine
+
+    client = adapter_client_with_nso
+    device_id = (await put_link(client, 10, 5, link_body(1, "stalled-checkout"))).json()["device_id"]
+    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    real_acquire = link._acquire_claims
+    claimed = asyncio.Event()
+
+    async def acquire_then_mark(*args):
+        held = await real_acquire(*args)
+        claimed.set()
+        return held
+
+    def stall_the_next_checkout(*_args):
+        if claimed.is_set():
+            claimed.clear()
+            await_only(asyncio.sleep(30))
+
+    monkeypatch.setattr(link, "_acquire_claims", acquire_then_mark)
+    engine = get_engine().sync_engine
+    event.listen(engine, "checkout", stall_the_next_checkout)
+    try:
+        request = asyncio.create_task(put_link(client, 10, 6, link_body(1, "stalled-checkout", attributes=("mtu",))))
+        answered = await _answered_within(request, 1.0 + 2.0 + 2.0)
+        resp = await asyncio.wait_for(request, timeout=60)
+    finally:
+        event.remove(engine, "checkout", stall_the_next_checkout)
+    assert answered, "the request outlived its budget in the checkout of its effect"
+    assert resp.json()["error"]["detail"] == {"reason": "retry"}
     assert await _claim_rows() == []
     assert await scope_of(device_id) == ["description"]

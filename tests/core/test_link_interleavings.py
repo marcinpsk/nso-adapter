@@ -447,8 +447,8 @@ async def test_a_revoked_claim_restarts_the_pass(adapter_client_with_nso, monkey
     real_acquire = link._acquire_claims
     revoked: list[str] = []
 
-    async def acquire_then_revoke(device_ids, deadline):
-        held = await real_acquire(device_ids, deadline)
+    async def acquire_then_revoke(*args):
+        held = await real_acquire(*args)
         if not revoked:
             revoked.append(held[0].token)
             async with session() as db:
