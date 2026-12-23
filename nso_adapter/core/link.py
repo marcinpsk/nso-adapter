@@ -17,8 +17,8 @@ scope, settings and addresses, and job admission last. The claims are released i
 effect transaction. A pass whose targets moved outside the held claims rolls back, releases
 every claim and starts again. A replay or a stale request is answered from a lock-free read
 before any claim, and one request never spends more than ``LINK_REQUEST_BUDGET_S`` from that
-read to its commit: at the budget the step in progress is cancelled, and the backend of a
-cancelled effect is cancelled explicitly.
+read to its commit: at the budget a read or the effect in progress is cancelled, the backend
+of a cancelled effect is cancelled explicitly, and a claim attempt is left to finish.
 """
 
 from __future__ import annotations
