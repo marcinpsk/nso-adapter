@@ -918,17 +918,20 @@ def _stall_once(engine, event_name: str, matches):
         event.remove(engine, event_name, stall)
 
 
-@pytest.mark.parametrize("cause", ["claim_lost", "stale_in_effect"])
+@pytest.mark.parametrize("cause", ["claim_lost", "stale_in_effect", "admission_exhausted"])
 async def test_a_stalled_rollback_in_the_effect_answers_retry_within_the_budget(
     adapter_client_with_nso, rival_engine, monkeypatch, cause
 ):
-    """The pass restarts on a lost claim, or the effect finds a newer fence; its rollback stalls."""
+    """The pass restarts, the effect finds a newer fence, or the sync admission fails; then the rollback stalls."""
+    import nso_adapter.core.jobs as jobs
     import nso_adapter.core.link as link
     from nso_adapter.store.db import get_engine
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "stalled-rollback"))).json()["device_id"]
     monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    if cause == "admission_exhausted":
+        monkeypatch.setattr(jobs, "_ADMISSION_RETRIES", 0)
     real_acquire = link._acquire_claims
     with _stall_once(get_engine().sync_engine, "rollback", lambda _conn: True) as armed:
 
@@ -937,7 +940,7 @@ async def test_a_stalled_rollback_in_the_effect_answers_retry_within_the_budget(
             async with rival_engine.begin() as rival:
                 if cause == "claim_lost":
                     await rival.execute(sa.delete(DeviceClaim).where(DeviceClaim.claim_token == held[0].token))
-                else:
+                elif cause == "stale_in_effect":
                     await rival.execute(
                         sa.text(
                             "UPDATE netbox_link SET link_seq = 9, last_op_kind = 'retire', last_op_id = '40', "

@@ -398,6 +398,9 @@ async def _effect_within(db: AsyncSession, effect, claims: list[ClaimRegistratio
                 if sqlstate not in _TRANSIENT_SQLSTATES:
                     raise
                 logger.info("link.pass_restarted", reason="transient", sqlstate=sqlstate)
+            except Exception:
+                await db.rollback()
+                raise
     except TimeoutError:
         budget_spent = True
     if budget_spent:
