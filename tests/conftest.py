@@ -682,6 +682,21 @@ async def pin_store_incarnation() -> None:
     await ensure_store_meta()
 
 
+async def other_backend_row_locks(db) -> list[tuple[str, str]]:
+    """Row locks that other backends hold on this database's tables, as (relation, mode)."""
+    # Autovacuum writes catalog rows in the clone; a catalog lock is not a test session's write.
+    result = await db.execute(
+        sa.text(
+            "SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+            "AND l.pid != pg_backend_pid() AND l.granted AND l.mode IN ('RowShareLock', 'RowExclusiveLock') "
+            "AND n.nspname <> 'pg_catalog'"
+        )
+    )
+    return [(relation, mode) for relation, mode in result]
+
+
 async def seed_device(
     *,
     nso_instance: str = "nso-dev",

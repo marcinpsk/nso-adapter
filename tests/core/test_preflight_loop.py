@@ -15,6 +15,7 @@ from nso_adapter.nso.refusal_protocol import refusal, row_ref
 from nso_adapter.store.db import get_engine, session
 from nso_adapter.store.models import DbInterface, Device, GenerationStatus
 from tests._secret_discipline import assert_text_contains, assert_text_free_of
+from tests.conftest import other_backend_row_locks
 from tests.core.test_action_apply_promotion import (
     _B,
     _apply,
@@ -57,13 +58,7 @@ class LoopTransport(PlanTransport):
         if request.method == "PUT":
             assert_text_contains(str(request.url), ["dry-run="])
             async with session() as db:
-                self.locks.extend(
-                    await db.execute(
-                        text(
-                            "SELECT relation FROM pg_locks WHERE pid != pg_backend_pid() AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND mode IN ('RowShareLock', 'RowExclusiveLock') AND granted"
-                        )
-                    )
-                )
+                self.locks.extend(await other_backend_row_locks(db))
             self.dry_requests.append(request)
             if self.before_dry_run is not None:
                 await self.before_dry_run()
@@ -616,6 +611,17 @@ async def test_preflight_sends_only_dry_runs(adapter_client, monkeypatch):
     assert_only_dry_runs(transport, 3)
     assert not transport.locks
     assert len(transport.fake.reads) == 1
+
+
+async def test_the_row_lock_probe_ignores_catalog_locks(store_engine):
+    # Autovacuum holds a pg_class row lock in the clone while it writes table statistics.
+    async with session() as holder:
+        await holder.execute(text("LOCK TABLE pg_catalog.pg_class IN ROW EXCLUSIVE MODE"))
+        async with session() as probe:
+            assert await other_backend_row_locks(probe) == []
+        await holder.execute(text("LOCK TABLE devices IN ROW EXCLUSIVE MODE"))
+        async with session() as probe:
+            assert await other_backend_row_locks(probe) == [("devices", "RowExclusiveLock")]
 
 
 async def test_preflight_pass_bound(adapter_client, monkeypatch):
