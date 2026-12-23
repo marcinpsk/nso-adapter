@@ -333,23 +333,24 @@ rules:
     paths:
       include: [nso_adapter/**]
       exclude: [nso_adapter/core/link.py]
-    patterns:
-      - pattern-either:
-          - pattern: nso_adapter.core.onboarding.set_scope(...)
-          - pattern: nso_adapter.core.onboarding.rekey_device(...)
-          - pattern: nso_adapter.core.onboarding.offboard_device(...)
-          - pattern: nso_adapter.core.failover.upsert_failover_ips(...)
-          - pattern: set_scope(...)
-          - pattern: rekey_device(...)
-          - pattern: offboard_device(...)
-          - pattern: upsert_failover_ips(...)
-          - pattern: $OBJECT.set_scope(...)
-          - pattern: $OBJECT.rekey_device(...)
-          - pattern: $OBJECT.offboard_device(...)
-          - pattern: $OBJECT.upsert_failover_ips(...)
-      - pattern-not-inside: |
-          async def teardown_device(...):
-              ...
+    pattern-either:
+      - pattern: nso_adapter.core.onboarding.set_scope(...)
+      - pattern: nso_adapter.core.onboarding.rekey_device(...)
+      - pattern: nso_adapter.core.failover.upsert_failover_ips(...)
+      - pattern: set_scope(...)
+      - pattern: rekey_device(...)
+      - pattern: upsert_failover_ips(...)
+      - pattern: $OBJECT.set_scope(...)
+      - pattern: $OBJECT.rekey_device(...)
+      - pattern: $OBJECT.upsert_failover_ips(...)
+      - patterns:
+          - pattern-either:
+              - pattern: nso_adapter.core.onboarding.offboard_device(...)
+              - pattern: offboard_device(...)
+              - pattern: $OBJECT.offboard_device(...)
+          - pattern-not-inside: |
+              async def teardown_device(...):
+                  ...
   - id: nso-authority-raw-sql
     languages: [python]
     severity: ERROR
