@@ -1009,7 +1009,8 @@ async def test_every_step_spends_one_shared_budget(adapter_client_with_nso, riva
         await discovery_holder.execute(sa.text("LOCK TABLE devices IN ACCESS EXCLUSIVE MODE"))
         started = time.monotonic()
         request = asyncio.create_task(put_link(client, 10, 6, link_body(1, "shared-budget", attributes=("mtu",))))
-        await asyncio.sleep(2.0)
+        await _wait_for_lock_wait(rival_engine)  # the budget runs from before this wait
+        await asyncio.sleep(2.0)  # the replay read waits 2 s of its budget
         await replay_holder.rollback()
         answered = await _answered_within(request, 1.8)
         elapsed = time.monotonic() - started
