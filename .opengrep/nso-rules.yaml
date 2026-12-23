@@ -328,8 +328,8 @@ rules:
     severity: ERROR
     message: >-
       Only the link transaction in core/link.py replaces a device's scope, management addresses or NSO
-      identity, or offboards it (#1930). Direct ORM writes, getattr calls and stored references stay
-      outside this rule.
+      identity. It and the claimed teardown_device in core/onboarding.py are the only offboard callers
+      (#1930). Direct ORM writes, getattr calls and stored references stay outside this rule.
     paths:
       include: [nso_adapter/**]
       exclude: [nso_adapter/core/link.py, nso_adapter/core/onboarding.py]
