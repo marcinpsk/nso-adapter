@@ -352,8 +352,8 @@ rules:
     languages: [python]
     severity: ERROR
     message: >-
-      In core/onboarding.py only the claimed teardown_device calls offboard_device; the other link
-      control writers run only in core/link.py (#1930).
+      In core/onboarding.py only the module-level claimed teardown_device calls offboard_device; the
+      other link control writers run only in core/link.py (#1930).
     paths:
       include: [nso_adapter/core/onboarding.py]
     pattern-either:
@@ -363,6 +363,9 @@ rules:
           - pattern-not-inside: |
               async def teardown_device(...):
                   ...
+      - patterns:
+          - pattern-either: *link_offboard_calls
+          - pattern-either: *shadow_owner
   - id: nso-authority-raw-sql
     languages: [python]
     severity: ERROR

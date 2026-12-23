@@ -21,3 +21,15 @@ async def teardown_device(db, device):
 async def sweep_orphans(db, device):
     # ruleid: nso-link-control-writer-onboarding
     await offboard_device(db, device)
+
+
+class Lifecycle:
+    async def teardown_device(self, db, device):
+        # ruleid: nso-link-control-writer-onboarding
+        await offboard_device(db, device)
+
+
+async def reap(db, device):
+    async def teardown_device():
+        # ruleid: nso-link-control-writer-onboarding
+        await offboard_device(db, device)
