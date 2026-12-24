@@ -323,6 +323,49 @@ rules:
     patterns:
       - pattern: nso_adapter.store.models.DeploymentGeneration(...)
       - pattern-either: *shadow_owner
+  - id: nso-link-control-writer
+    languages: [python]
+    severity: ERROR
+    message: >-
+      Only the link transaction in core/link.py replaces a device's scope, management addresses or NSO
+      identity. It and the claimed teardown_device in core/onboarding.py are the only offboard callers
+      (#1930). Direct ORM writes, getattr calls and stored references stay outside this rule.
+    paths:
+      include: [nso_adapter/**]
+      exclude: [nso_adapter/core/link.py, nso_adapter/core/onboarding.py]
+    pattern-either:
+      - pattern-either: &link_control_writer_calls
+          - pattern: nso_adapter.core.onboarding.set_scope(...)
+          - pattern: nso_adapter.core.onboarding.rekey_device(...)
+          - pattern: nso_adapter.core.failover.upsert_failover_ips(...)
+          - pattern: set_scope(...)
+          - pattern: rekey_device(...)
+          - pattern: upsert_failover_ips(...)
+          - pattern: $OBJECT.set_scope(...)
+          - pattern: $OBJECT.rekey_device(...)
+          - pattern: $OBJECT.upsert_failover_ips(...)
+      - pattern-either: &link_offboard_calls
+          - pattern: nso_adapter.core.onboarding.offboard_device(...)
+          - pattern: offboard_device(...)
+          - pattern: $OBJECT.offboard_device(...)
+  - id: nso-link-control-writer-onboarding
+    languages: [python]
+    severity: ERROR
+    message: >-
+      In core/onboarding.py only the module-level claimed teardown_device calls offboard_device; the
+      other link control writers run only in core/link.py (#1930).
+    paths:
+      include: [nso_adapter/core/onboarding.py]
+    pattern-either:
+      - pattern-either: *link_control_writer_calls
+      - patterns:
+          - pattern-either: *link_offboard_calls
+          - pattern-not-inside: |
+              async def teardown_device(...):
+                  ...
+      - patterns:
+          - pattern-either: *link_offboard_calls
+          - pattern-either: *shadow_owner
   - id: nso-authority-raw-sql
     languages: [python]
     severity: ERROR
@@ -512,63 +555,22 @@ rules:
   - id: nso-api-conflict-handler-contract
     languages: [python]
     severity: ERROR
-    message: Use one approved authored LookupError conflict handler and its stable reason.
+    message: The device API handles no LookupError; refuse with an authored message and a stable reason instead.
     paths:
       include:
         - nso_adapter/api/devices.py
         - review-patterns.py
-    patterns:
-      - pattern-either:
-          - pattern: |
-              try:
-                ...
-              except LookupError as $EXCEPTION:
-                $HANDLER
-          - pattern: |
-              try:
-                ...
-              except LookupError:
-                $HANDLER
-      - pattern-not: |
-          try:
-            ...
-          except LookupError:
-            refused = api_error(
-                409,
-                "conflict",
-                _NETBOX_DEVICE_CLAIMED_MESSAGE,
-                {"reason": "netbox_device_claimed"},
-            )
-      - pattern-not: |
-          try:
-            ...
-          except LookupError:
-            refused = api_error(
-                409,
-                "conflict",
-                _DEVICE_IDENTITY_CLAIMED_MESSAGE,
-                {"reason": "identity_claimed"},
-            )
-      - pattern-not: |
+    pattern-either:
+      - pattern: |
           try:
             ...
           except LookupError as $EXCEPTION:
-            refused = api_error(
-                409,
-                "conflict",
-                _NETBOX_DEVICE_CLAIMED_MESSAGE,
-                {"reason": "netbox_device_claimed"},
-            )
-      - pattern-not: |
+            $HANDLER
+      - pattern: |
           try:
             ...
-          except LookupError as $EXCEPTION:
-            refused = api_error(
-                409,
-                "conflict",
-                _DEVICE_IDENTITY_CLAIMED_MESSAGE,
-                {"reason": "identity_claimed"},
-            )
+          except LookupError:
+            $HANDLER
   - id: nso-failure-detail-raw-exception-renderer
     languages: [python]
     severity: ERROR
@@ -862,7 +864,6 @@ rules:
         - nso_adapter/core/subinterface.py
         - nso_adapter/core/lag_topology.py
         - nso_adapter/core/interface_mtu.py
-        - nso_adapter/bindings/netbox/scope.py
         - nso_adapter/secrets/vault.py
         - review-patterns.py
     patterns:

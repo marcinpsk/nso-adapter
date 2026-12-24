@@ -44,6 +44,7 @@ from nso_adapter.store.ddl import (
     generation_immutability_ddl,
     job_coalescible_immutability_ddl,
     job_terminal_evidence_immutability_ddl,
+    link_fence_table_ddl,
     observation_immutability_ddl,
 )
 from nso_adapter.store.execution_evidence import validate_catalog_payload
@@ -131,6 +132,8 @@ class Device(Base):
     # Monotonic generation of the mapped NSO source. Rekey increments it so a read
     # fetched before an A→B→A mapping change cannot publish against the new source.
     source_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1, server_default="1")
+    # The X-Link-Seq of the link that last changed this device's control state (#1930).
+    control_link_seq: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0, server_default="0")
     ned_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
     # Last platform version learned from a capability probe — lets the capability
     # cache resolve this device's (ned_id, sw_version) key WITHOUT a live probe.
@@ -144,9 +147,8 @@ class Device(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=func.now(), onupdate=func.now())
 
-    # Both identities are enforced in the DATABASE, not just by onboard_device's select-then-
-    # insert: two concurrent onboards can both find nothing and both insert, and the duplicates
-    # are permanent — the scope reconcile keys ownership by netbox_device_id and so keeps both.
+    # Both identities are enforced in the DATABASE: two concurrent writers (a provision mapping, a
+    # link) can both find nothing and both insert, and only these constraints decide the race.
     # netbox_device_id is unique only where non-null (a device provisioned into NSO without a
     # NetBox link is a legitimate leftover, and several may exist).
     __table_args__ = (
@@ -911,9 +913,8 @@ def _validate_outcome_catalog(_mapper, _connection, outcome: RowOutcome) -> None
 class DeviceSettings(Base):
     """Per-device settings from the plugin's NSODeviceManagement model (Phase 2).
 
-    Written by ``PUT /devices/{id}/scope`` (the ``auto_apply`` field) and
-    refreshed by the scope reconciler.  Kept separate from ``Device`` so all
-    plugin-sourced settings are obviously plugin-sourced.
+    Written only by the link (``PUT /api/v1/netbox-devices/{id}/link``, #1930). Kept separate
+    from ``Device`` so all plugin-sourced settings are obviously plugin-sourced.
     """
 
     __tablename__ = "device_settings"
@@ -1740,11 +1741,11 @@ class DeviceClaim(Base):
 
     __tablename__ = "device_claim"
     __table_args__ = (
-        # Closed five-value set — every holder acquires the same claim. String + CHECK
+        # Closed six-value set — every holder acquires the same claim. String + CHECK
         # rather than a PG enum, matching ck_srt_marking: a new enum type widens the
         # parity snapshot's type set and needs ALTER TYPE care forever.
         CheckConstraint(
-            "purpose IN ('job', 'intent_put', 'teardown', 'sweep', 'failover')",
+            "purpose IN ('job', 'intent_put', 'teardown', 'sweep', 'failover', 'link')",
             name="ck_device_claim_purpose",
         ),
         UniqueConstraint("claim_token", name="uq_device_claim_token"),
@@ -1767,6 +1768,71 @@ class DeviceClaim(Base):
     job_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
     acquired_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     heartbeat_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class LinkOperation(str, enum.Enum):
+    """The plugin operation that last advanced a link fence (#1930)."""
+
+    bind = "bind"
+    retire = "retire"
+    provision = "provision"
+
+
+class _LinkFence:
+    """The columns both fences share. ``link_seq = 0`` is a row no request has advanced yet."""
+
+    link_seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    last_op_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_op_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # The answer of the last admitted request, returned again on its replay.
+    last_result: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    admitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+def _fence_checks(table: str) -> tuple[CheckConstraint, ...]:
+    return (
+        CheckConstraint("link_seq >= 0", name=f"ck_{table}_seq"),
+        CheckConstraint(
+            "last_op_kind IS NULL OR last_op_kind IN ('bind', 'retire', 'provision')", name=f"ck_{table}_op_kind"
+        ),
+        CheckConstraint(
+            "(link_seq = 0) = (last_op_kind IS NULL) AND (last_op_kind IS NULL) = (last_op_id IS NULL) "
+            "AND (last_op_kind IS NULL) = (last_result IS NULL) AND (last_op_kind IS NULL) = (admitted_at IS NULL)",
+            name=f"ck_{table}_admission",
+        ),
+    )
+
+
+class LinkHead(_LinkFence, Base):
+    """The link fence of one plugin management row (#1930)."""
+
+    __tablename__ = "link_head"
+    __table_args__ = _fence_checks("link_head")
+
+    management_key: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+
+
+class NetboxLink(_LinkFence, Base):
+    """The link fence of one NetBox device, and the operation that holds its device (#1930).
+
+    The key is the management row that last bound the device, or the provision attempt that
+    mapped it; at most one of the two is set, and none once a retirement removed the device.
+    """
+
+    __tablename__ = "netbox_link"
+    __table_args__ = (
+        *_fence_checks("netbox_link"),
+        CheckConstraint("key_management IS NULL OR key_provision_attempt IS NULL", name="ck_netbox_link_single_key"),
+    )
+
+    netbox_device_id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
+    key_management: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    key_provision_attempt: Mapped[uuid.UUID | None] = mapped_column(PGUUID(as_uuid=True), nullable=True)
+
+
+for _fence in (LinkHead, NetboxLink):
+    for _statement in link_fence_table_ddl(_fence.__tablename__):
+        event.listen(_fence.__table__, "after_create", DDL(_statement))
 
 
 class StaticRouteTombstone(Base):
@@ -3104,8 +3170,9 @@ class RefreshOutcomePointer(Base):
         Integer, ForeignKey("devices.id", ondelete="CASCADE"), nullable=False, index=True
     )
     family: Mapped[str] = mapped_column(String(32), nullable=False)
+    # Indexed: every deleted refresh outcome checks this key, and offboard deletes a whole history.
     attempt_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("refresh_outcome.id", ondelete="CASCADE"), nullable=False
+        Integer, ForeignKey("refresh_outcome.id", ondelete="CASCADE"), nullable=False, index=True
     )
     # Revision of the last authoritative mirror-body publication. Kept/error
     # attempts advance attempt_id but deliberately preserve this value.

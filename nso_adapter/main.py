@@ -21,6 +21,7 @@ from nso_adapter.api.bgp import router as bgp_router
 from nso_adapter.api.candidate_ingestion import candidate_registry
 from nso_adapter.api.capability import router as capability_router
 from nso_adapter.api.config import router as config_router
+from nso_adapter.api.devices import DeviceProvision
 from nso_adapter.api.devices import router as devices_router
 from nso_adapter.api.errors import (
     DOMAIN_CONFLICTS,
@@ -46,6 +47,8 @@ from nso_adapter.api.lag_config import LagConfigApplyRequest
 from nso_adapter.api.lag_config import router as lag_config_router
 from nso_adapter.api.lag_topology import router as lag_topology_router
 from nso_adapter.api.logging_config import router as logging_config_router
+from nso_adapter.api.netbox_links import LinkIn, RetireIn
+from nso_adapter.api.netbox_links import router as netbox_links_router
 from nso_adapter.api.nso_instances import router as nso_instances_router
 from nso_adapter.api.ospf import router as ospf_router
 from nso_adapter.api.provision_attempts import router as provision_attempts_router
@@ -145,6 +148,10 @@ _WIDE_INTEGER_FIELDS = (
     (SettlementObservationIn, "after_settle_seq"),
     (LagConfigApplyRequest, "source_revision"),
     (SwitchportApplyRequest, "source_revision"),
+    (DeviceProvision, "link_seq"),
+    (LinkIn, "management_key"),
+    (RetireIn, "retirement_id"),
+    (RetireIn, "management_key"),
 )
 
 
@@ -164,8 +171,11 @@ def _preserve_exact_openapi_integer_bounds(app: FastAPI) -> None:
         for model, field in _WIDE_INTEGER_FIELDS:
             declared = model.model_json_schema()["properties"][field]
             published = components[model.__name__]["properties"][field]
-            published["minimum"] = declared["minimum"]
-            published["maximum"] = declared["maximum"]
+            # A nullable field publishes its bounds on the integer branch of its anyOf.
+            for exact, rendered in zip(declared.get("anyOf", [declared]), published.get("anyOf", [published])):
+                if exact.get("type") == "integer":
+                    rendered["minimum"] = exact["minimum"]
+                    rendered["maximum"] = exact["maximum"]
         return schema
 
     app.openapi = openapi  # type: ignore[method-assign]
@@ -581,6 +591,7 @@ def create_app(*, lifespan_context: Callable[[FastAPI], AbstractAsyncContextMana
     app.include_router(health_router)
     app.include_router(nso_instances_router)
     app.include_router(devices_router)
+    app.include_router(netbox_links_router)
     app.include_router(scope_router)
     app.include_router(intent_router)
     app.include_router(intent_receipts_router)

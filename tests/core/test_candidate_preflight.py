@@ -132,7 +132,7 @@ async def push(api, device_id, stream, body, seq=42):
         method,
         path.format(device_id=device_id) + ("?store_only=true" if method == "PUT" else ""),
         json=body,
-        headers=AUTH | ({"X-Push-Seq": str(seq)} if method == "PUT" else {}),
+        headers=AUTH | ({"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"} if method == "PUT" else {}),
     )
 
 

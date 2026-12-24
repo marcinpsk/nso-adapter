@@ -316,14 +316,14 @@ async def _seed_tombstone(device_id: int, *, route_id: int = 7, job_id: int | No
 
 
 async def test_offboard_cascades_tombstones(adapter_client):
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.models import Device, StaticRouteTombstone
 
     device_id = await seed_device(nso_device_name="sr-tomb-cascade", netbox_device_id=9601)
     await _seed_tombstone(device_id)
 
     async with session() as db:
-        await offboard_device(db, await db.get(Device, device_id))
+        await teardown_device(db, await db.get(Device, device_id))
     async with session() as db:
         remaining = (
             (await db.execute(sa.select(StaticRouteTombstone).where(StaticRouteTombstone.device_id == device_id)))

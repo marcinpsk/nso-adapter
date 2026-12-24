@@ -475,6 +475,7 @@ async def test_put_ip_intent_unknown_interface_record_uses_device_id(adapter_cli
             delete_origin=False,
             backfill_only=False,
         ),
+        control_link_seq=0,
     )
     device_id = await seed_device(nso_device_name="ip-intent-defensive", netbox_device_id=911)
     with capture_logs() as logs:

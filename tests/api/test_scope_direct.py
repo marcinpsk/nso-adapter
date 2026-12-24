@@ -2,7 +2,7 @@
 # Copyright (C) 2025 Marcin Zieba <marcinpsk@gmail.com>
 """Direct unit tests for scope.py endpoint functions.
 
-These tests call get_scope() / update_scope() directly with a real
+These tests call get_scope() directly with a real
 SQLAlchemy session, bypassing FastAPI's HTTP layer.  This approach
 guarantees coverage.py tracks all lines in async function bodies.
 """
@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nso_adapter.api.errors import ApiError
-from nso_adapter.api.scope import ScopeUpdate, get_scope, update_scope
+from nso_adapter.api.scope import get_scope
 from nso_adapter.store.models import Device, DeviceSettings, ManagedScope
 from tests.conftest import session
 
@@ -69,54 +69,3 @@ async def test_get_scope_respects_auto_apply_from_settings(adapter_client):
 
         result = await get_scope(device_id=device_id, db=db)
         assert result["auto_apply"] is True
-
-
-# ── update_scope ──────────────────────────────────────────────────────────────
-
-
-async def test_update_scope_replaces_attributes(adapter_client):
-    """update_scope() replaces managed attributes with new list."""
-    async with session() as db:
-        device_id = await _seed(db, "scope-direct-04", 710, ["description"])
-        body = ScopeUpdate(attributes=["description", "enabled"], auto_apply=False)
-        result = await update_scope(device_id=device_id, body=body, db=db)
-        assert set(result["attributes"]) == {"description", "enabled"}
-
-
-async def test_update_scope_clears_all_attributes(adapter_client):
-    """update_scope() with empty list removes all managed attributes."""
-    async with session() as db:
-        device_id = await _seed(db, "scope-direct-05", 711, ["description", "enabled"])
-        body = ScopeUpdate(attributes=[], auto_apply=False)
-        result = await update_scope(device_id=device_id, body=body, db=db)
-        assert result["attributes"] == []
-
-
-async def test_update_scope_creates_device_settings(adapter_client):
-    """update_scope() creates DeviceSettings with auto_apply when none exists."""
-    async with session() as db:
-        device_id = await _seed(db, "scope-direct-06", 712, [])
-        body = ScopeUpdate(attributes=["description"], auto_apply=True)
-        result = await update_scope(device_id=device_id, body=body, db=db)
-        assert result["auto_apply"] is True
-
-
-async def test_update_scope_updates_existing_device_settings(adapter_client):
-    """update_scope() updates auto_apply on an existing DeviceSettings row."""
-    async with session() as db:
-        device_id = await _seed(db, "scope-direct-07", 713, ["description"])
-        db.add(DeviceSettings(device_id=device_id, auto_apply=False))
-        await db.commit()
-
-        body = ScopeUpdate(attributes=["description"], auto_apply=True)
-        result = await update_scope(device_id=device_id, body=body, db=db)
-        assert result["auto_apply"] is True
-
-
-async def test_update_scope_unknown_device_raises_404(adapter_client):
-    """update_scope() with non-existent device_id raises ApiError 404."""
-    async with session() as db:
-        body = ScopeUpdate(attributes=["description"], auto_apply=False)
-        with pytest.raises(ApiError) as exc_info:
-            await update_scope(device_id=99999, body=body, db=db)
-        assert exc_info.value.status_code == 404

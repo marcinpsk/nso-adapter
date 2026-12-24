@@ -505,7 +505,7 @@ async def test_offboard_queued_writer_needs_no_token(adapter_client, monkeypatch
     uses the bulk helper because a per-job helper cannot express its unbounded row set.
     """
     from nso_adapter.core import claim as claim_mod
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.models import Device, Job, JobStatus, JobType
 
     device_id = await seed_device(nso_device_name="s1-queued-sourced", netbox_device_id=9908)
@@ -521,7 +521,7 @@ async def test_offboard_queued_writer_needs_no_token(adapter_client, monkeypatch
     monkeypatch.setattr(claim_mod, "terminalize_queued_bulk", _spy)
 
     async with session() as db:
-        await offboard_device(db, await db.get(Device, device_id))
+        await teardown_device(db, await db.get(Device, device_id))
 
     assert calls == [device_id], "offboard did not terminalize through the bulk helper"
     offboarded = await _row(queued_id)

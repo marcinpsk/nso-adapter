@@ -217,7 +217,7 @@ async def test_projection_lock_takes_the_device_before_the_counter(adapter_clien
 async def test_projection_writer_commits_before_real_offboard(adapter_client, rival_engine):
     from nso_adapter.core import claim as claim_module
     from nso_adapter.core.generation import lock_projection
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.db import get_engine
     from nso_adapter.store.models import Device, DeviceClaim, Job, JobStatus, JobType
 
@@ -239,7 +239,7 @@ async def test_projection_writer_commits_before_real_offboard(adapter_client, ri
             return registration
 
         with patch.object(claim_module, "acquire_claim_or_refuse", acquire_claim_then_wait):
-            teardown = asyncio.create_task(offboard_device(offboarding, device))
+            teardown = asyncio.create_task(teardown_device(offboarding, device))
             try:
                 await asyncio.wait_for(claim_acquired.wait(), timeout=10)
                 async with session() as check:
@@ -279,7 +279,7 @@ async def test_projection_writer_commits_before_real_offboard(adapter_client, ri
 
 async def test_switching_writer_commits_before_real_offboard(adapter_client, rival_engine):
     from nso_adapter.core import claim as claim_module
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.core.switching_intent import LagBundleSnapshot, replace_lag_snapshot
     from nso_adapter.store.db import get_engine
     from nso_adapter.store.models import Device, LagBundleIntent
@@ -302,7 +302,7 @@ async def test_switching_writer_commits_before_real_offboard(adapter_client, riv
             return registration
 
         with patch.object(claim_module, "acquire_claim_or_refuse", acquire_claim_then_wait):
-            teardown = asyncio.create_task(offboard_device(offboarding, device))
+            teardown = asyncio.create_task(teardown_device(offboarding, device))
             try:
                 await asyncio.wait_for(claim_acquired.wait(), timeout=10)
                 await replace_lag_snapshot(
@@ -452,7 +452,7 @@ async def _run_offboard_loser(kind: str, adapter_client, device_id: int):
     ("retry_carrier", "auto_apply_put", "removal_put", "force_removal", "lag_store", "switchport_store"),
 )
 async def test_real_offboard_commits_before_a_waiting_writer(adapter_client, rival_engine, writer_kind):
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.db import get_engine
     from nso_adapter.store.models import BfdIntent, Device
 
@@ -467,7 +467,7 @@ async def test_real_offboard_commits_before_a_waiting_writer(adapter_client, riv
         await gate.execute(sa.select(BfdIntent.id).where(BfdIntent.id == bfd_id).with_for_update())
         device = await offboarding.get(Device, device_id)
         offboarding_pid = await _backend_pid(offboarding)
-        teardown = asyncio.create_task(offboard_device(offboarding, device))
+        teardown = asyncio.create_task(teardown_device(offboarding, device))
         writer = None
         try:
             await _wait_for_blocked_query(

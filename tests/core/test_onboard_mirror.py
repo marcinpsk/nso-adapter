@@ -11,9 +11,11 @@ from __future__ import annotations
 
 from ipaddress import ip_address
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import pytest
 
+from nso_adapter.core.claim import ClaimRegistration
 from nso_adapter.nso.client import NsoClient
 from tests.conftest import session
 
@@ -40,6 +42,9 @@ async def _provision(db, client, refresh_spy, *, name):
             ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114",
             authgroup="network",
             netbox_device_id=771,
+            link_seq=1,
+            provision_attempt_id=uuid4(),
+            reg=ClaimRegistration(),
         )
 
 

@@ -41,5 +41,5 @@ intent_claim_wait_seconds: 5.0
 
 scheduler:
   poll_interval: 15           # minutes between NSO device polls
-  scope_reconcile_interval: 5 # minutes between scope reconciliation runs
+  scope_reconcile_interval: 5 # minutes between intent reconciliation runs
   orphan_reap_interval: 5     # minutes between reaps of jobs stranded 'running' by a dead worker (0 disables)

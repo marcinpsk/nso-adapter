@@ -72,14 +72,6 @@ $$ LANGUAGE plpgsql;
     )
 
 
-def generation_immutability_drop_ddl() -> tuple[str, ...]:
-    """Return the statements that remove the trigger and its function."""
-    return (
-        f"DROP TRIGGER IF EXISTS {GENERATION_IMMUTABLE_TRIGGER} ON deployment_generation",
-        f"DROP FUNCTION IF EXISTS {_FUNCTION}()",
-    )
-
-
 def generation_carrier_immutability_ddl() -> tuple[str, ...]:
     """Freeze terminal snapshots; a snapshot written at terminalization must match the terminal carrier."""
     return (
@@ -129,14 +121,6 @@ $$ LANGUAGE plpgsql;
     )
 
 
-def generation_carrier_immutability_drop_ddl() -> tuple[str, ...]:
-    """Return the statements that remove the generation carrier guard."""
-    return (
-        "DROP TRIGGER IF EXISTS deployment_generation_carrier_immutable ON deployment_generation",
-        "DROP FUNCTION IF EXISTS deployment_generation_reject_carrier_rewrite()",
-    )
-
-
 def job_terminal_evidence_immutability_ddl() -> tuple[str, ...]:
     """Freeze terminal job status and payload while retaining lifecycle updates."""
     return (
@@ -159,14 +143,6 @@ $$ LANGUAGE plpgsql;
         "DROP TRIGGER IF EXISTS job_terminal_evidence_immutable ON jobs",
         "CREATE TRIGGER job_terminal_evidence_immutable BEFORE UPDATE ON jobs "
         "FOR EACH ROW EXECUTE FUNCTION job_reject_terminal_evidence_rewrite()",
-    )
-
-
-def job_terminal_evidence_immutability_drop_ddl() -> tuple[str, ...]:
-    """Return the statements that remove the terminal job guard."""
-    return (
-        "DROP TRIGGER IF EXISTS job_terminal_evidence_immutable ON jobs",
-        "DROP FUNCTION IF EXISTS job_reject_terminal_evidence_rewrite()",
     )
 
 
@@ -197,14 +173,6 @@ def job_coalescible_immutability_ddl() -> tuple[str, ...]:
     )
 
 
-def job_coalescible_immutability_drop_ddl() -> tuple[str, ...]:
-    """Return the statements that remove the job queue-class trigger."""
-    return (
-        f"DROP TRIGGER IF EXISTS {JOB_COALESCIBLE_IMMUTABLE_TRIGGER} ON jobs",
-        f"DROP FUNCTION IF EXISTS {_JOB_COALESCIBLE_FUNCTION}()",
-    )
-
-
 def observation_immutability_ddl() -> tuple[str, ...]:
     return (
         """
@@ -219,13 +187,6 @@ $$ LANGUAGE plpgsql;
         "DROP TRIGGER IF EXISTS read_observation_immutable ON read_observation",
         "CREATE TRIGGER read_observation_immutable BEFORE UPDATE ON read_observation "
         "FOR EACH ROW EXECUTE FUNCTION read_observation_reject_update()",
-    )
-
-
-def observation_immutability_drop_ddl() -> tuple[str, ...]:
-    return (
-        "DROP TRIGGER IF EXISTS read_observation_immutable ON read_observation",
-        "DROP FUNCTION IF EXISTS read_observation_reject_update()",
     )
 
 
@@ -292,10 +253,43 @@ $$ LANGUAGE plpgsql;
     )
 
 
-def execution_evidence_immutability_drop_ddl() -> tuple[str, ...]:
+#: The two link fence tables (#1930). Each row orders one key's link requests.
+LINK_FENCE_TABLES: tuple[str, ...] = ("link_head", "netbox_link")
+_LINK_FENCE_FUNCTION = "link_fence_reject_regression"
+_LINK_FENCE_DELETE_FUNCTION = "link_fence_reject_delete"
+
+
+def link_fence_table_ddl(table: str) -> tuple[str, ...]:
+    """Guard one fence table: every update must raise its sequence, and no DELETE or TRUNCATE removes a row."""
     return (
-        "DROP TRIGGER IF EXISTS row_outcome_immutable ON row_outcome",
-        "DROP FUNCTION IF EXISTS row_outcome_reject_update()",
-        "DROP TRIGGER IF EXISTS execution_attempt_immutable ON apply_execution_attempt",
-        "DROP FUNCTION IF EXISTS execution_attempt_reject_rewrite()",
+        f"""
+CREATE OR REPLACE FUNCTION {_LINK_FENCE_FUNCTION}() RETURNS trigger AS $$
+BEGIN
+    IF NEW.link_seq <= OLD.link_seq THEN
+        RAISE EXCEPTION USING
+            ERRCODE = 'integrity_constraint_violation',
+            MESSAGE = TG_TABLE_NAME || ': the link sequence may only increase';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+""".strip(),
+        f"""
+CREATE OR REPLACE FUNCTION {_LINK_FENCE_DELETE_FUNCTION}() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION USING
+        ERRCODE = 'integrity_constraint_violation',
+        MESSAGE = TG_TABLE_NAME || ': link fences are never deleted';
+END;
+$$ LANGUAGE plpgsql;
+""".strip(),
+        f"DROP TRIGGER IF EXISTS {table}_seq_monotonic ON {table}",
+        f"CREATE TRIGGER {table}_seq_monotonic BEFORE UPDATE ON {table} "
+        f"FOR EACH ROW EXECUTE FUNCTION {_LINK_FENCE_FUNCTION}()",
+        f"DROP TRIGGER IF EXISTS {table}_never_deleted ON {table}",
+        f"CREATE TRIGGER {table}_never_deleted BEFORE DELETE ON {table} "
+        f"FOR EACH ROW EXECUTE FUNCTION {_LINK_FENCE_DELETE_FUNCTION}()",
+        f"DROP TRIGGER IF EXISTS {table}_never_truncated ON {table}",
+        f"CREATE TRIGGER {table}_never_truncated BEFORE TRUNCATE ON {table} "
+        f"FOR EACH STATEMENT EXECUTE FUNCTION {_LINK_FENCE_DELETE_FUNCTION}()",
     )

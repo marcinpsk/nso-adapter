@@ -738,6 +738,17 @@ async def _get_or_create_failover(db: AsyncSession, device_id: int) -> DeviceFai
     return row
 
 
+async def active_oob_conflict(db: AsyncSession, device_id: int) -> bool:
+    """Return whether the last address report conflicts with the OOB address the device dials.
+
+    :func:`upsert_failover_ips` sets or clears the flag on every report, so read it after one.
+    """
+    reason = await db.scalar(
+        select(DeviceFailover.failback_blocked_reason).where(DeviceFailover.device_id == device_id)
+    )
+    return reason == _BLOCKED_ACTIVE_OOB_CONFLICT
+
+
 async def upsert_failover_ips(
     db: AsyncSession,
     device: Device,
@@ -761,8 +772,7 @@ async def upsert_failover_ips(
     hysteresis that threshold exists to provide was spent on the address that is gone.
 
     Does NOT create a row when there is nothing to store (both IPs None and no existing
-    row) — so the per-device scope reconcile doesn't litter empty rows for devices an
-    older plugin reports without IPs.
+    row), so a link for a device without management addresses writes no empty row.
 
     While the device is active on OOB, its stored OOB address is also the address NSO is
     dialing. A conflicting report cannot replace that address or promote it into the

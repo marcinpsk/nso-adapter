@@ -76,8 +76,8 @@ New endpoints introduced in Phase 2:
 
 Extended:
 
-- `PUT /api/v1/devices/{id}/scope` body now also carries `auto_apply`
-  (Phase 2, optional, default `false`).
+- `PUT /api/v1/netbox-devices/{id}/link` (#1930) is the only writer of the device's scope,
+  settings (`auto_apply`, `sync_before_apply`) and management addresses.
 - `GET /api/v1/devices/{id}/interfaces` `attrs` now carries `intent_value`,
   `last_apply_at`, `last_apply_error` (null in Phase 1).
 - `compliance_status` enum gains `accepted`, `deploying`, `apply_failed`.
@@ -160,7 +160,7 @@ parallel names (`adapter_bearer_token`, `api_token`, `bearer_token`, etc.).
   Codes: `unauthorized`, `not_found`, `validation_error`, `nso_unreachable`,
   `netbox_unreachable`, `conflict`, `internal`.
 - Concurrency is heterogeneous. `DeviceClaim` permits one executing device job at
-  a time. Sync, sync-from-NSO, detect-drift, connect, and sync-notify return `409`
+  a time. Sync, sync-from-NSO, detect-drift, and connect return `409`
   only for a queued job of the same requested type; running jobs permit successors.
   Force-removal always creates a distinct job and does not deduplicate by scope.
   Manual Apply returns `200` before its active-job check when nothing is promotable;
@@ -168,8 +168,10 @@ parallel names (`adapter_bearer_token`, `api_token`, `bearer_token`, etc.).
   Retry and abandon check only the blocked generation barrier and may return `202`
   while unrelated queued or running jobs coexist.
 - Device ID = integer PK in the adapter DB, **not** the NSO device name.
-- `PATCH /devices/{id}` re-keys mapping (changing `nso_device_name` or
-  `nso_instance`); interface state is cleared, job history retained.
+- `PUT /api/v1/netbox-devices/{id}/link` re-keys the mapping (a new `nso_device_name` or
+  `nso_instance`) in the fenced link transaction; the read mirrors and the scope are cleared.
+  It is not a partial update: see "Link" in `docs/api-contract.md` for the required
+  `X-Link-Seq` header, the full request body and the identity ownership rules.
 
 ## Coding Conventions
 

@@ -322,7 +322,7 @@ async def action_sync(
     db: AsyncSession = Depends(get_db),
 ):
     # Operator Sync-Now = READSEM grain c: the mirror fan-out reads ONE atomic
-    # device-state-read build. The plugin's sync-notify below stays grain b (automatic,
+    # device-state-read build. The sync a link admits stays grain b (automatic,
     # frequent - the record-served projection).
     return await _trigger(device_id, JobType.sync_now, db)
 
@@ -370,25 +370,6 @@ async def action_connect(
     db: AsyncSession = Depends(get_db),
 ):
     return await _trigger(device_id, JobType.connect, db)
-
-
-@router.post(
-    "/{device_id}/sync-notify",
-    status_code=202,
-    dependencies=[Depends(verify_token)],
-    response_model=JobTriggerOut,
-    responses=_TRIGGER_ERRORS,
-)
-async def sync_notify(
-    device_id: int,
-    db: AsyncSession = Depends(get_db),
-):
-    """Handle the NetBox plugin's notification that scope or intent changed for this device.
-
-    A queued sync job returns 409 with its job id. A running sync job permits a queued
-    successor, and jobs of other types do not refuse the notification.
-    """
-    return await _trigger(device_id, JobType.sync, db)
 
 
 @router.post(

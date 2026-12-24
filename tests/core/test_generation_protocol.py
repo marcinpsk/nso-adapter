@@ -626,7 +626,7 @@ async def test_f4_d_a_malformed_or_out_of_domain_push_sequence_is_rejected(adapt
     resp = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent",
         json={"vlans": [{"vlan_id": 10, "name": ""}]},
-        headers={**AUTH, "X-Push-Seq": raw},
+        headers={**AUTH, "X-Push-Seq": raw, "X-Link-Control-Seq": "0"},
     )
 
     assert resp.status_code == 422, f"{raw!r} was silently converted to an unkeyed write"
@@ -642,7 +642,7 @@ async def test_f4_d_a_malformed_push_sequence_is_not_echoed(adapter_client):
     resp = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent",
         json={"vlans": []},
-        headers={**AUTH, "X-Push-Seq": raw},
+        headers={**AUTH, "X-Push-Seq": raw, "X-Link-Control-Seq": "0"},
     )
 
     assert resp.status_code == 422

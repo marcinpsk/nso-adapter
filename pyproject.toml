@@ -99,8 +99,8 @@ parse_squash_commits = false
 extend_exclude = ["\\.opengrep"]
 
 [tool.deptry.per_rule_ignores]
-# SQLAlchemy loads the drivers by URL scheme; pydantic-settings reads .env through python-dotenv.
-DEP002 = ["asyncpg", "psycopg2-binary", "python-dotenv"]
+# SQLAlchemy loads psycopg2 by URL scheme; pydantic-settings reads .env through python-dotenv.
+DEP002 = ["psycopg2-binary", "python-dotenv"]
 # pydantic pins the exact pydantic-core release it was built against.
 DEP003 = ["pydantic_core"]
 
@@ -117,7 +117,7 @@ exclude = "^alembic/versions/"
 
 [[tool.mypy.overrides]]
 # These libraries do not publish type information.
-module = ["apscheduler.*", "hvac.*"]
+module = ["apscheduler.*", "asyncpg.*", "hvac.*"]
 ignore_missing_imports = true
 
 [tool.coverage.run]

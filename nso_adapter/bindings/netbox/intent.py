@@ -48,7 +48,7 @@ async def fetch_all_intent(client: NetboxClient) -> list[PluginIntentRecord]:
     url = f"{client._base}{_PLUGIN_INTENT_PATH}"
     results: list[dict] = []
 
-    # Shared pooled client — must NOT be entered as a context manager (see fetch_all_scope):
+    # Shared pooled client — must NOT be entered as a context manager:
     # it is a reused singleton, so `async with` raises "Cannot open a client instance more
     # than once" and would close the pool on exit. Lifecycle is owned by NetboxClient.aclose().
     c = client._client()

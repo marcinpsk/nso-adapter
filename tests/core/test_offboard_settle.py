@@ -30,7 +30,7 @@ async def test_offboard_terminalizes_unsequenced_and_detaches_history(adapter_cl
     about to be detached anyway), or the design "repairing" the ``device_id`` null-out so a
     deleted device keeps a feed nothing will ever consume.
     """
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
 
     device_id = await seed_device(nso_device_name="offboard-settle", netbox_device_id=8501)
 
@@ -53,7 +53,7 @@ async def test_offboard_terminalizes_unsequenced_and_detaches_history(adapter_cl
     assert write.settle_seq == 1
 
     async with session() as db:
-        await offboard_device(db, await db.get(Device, device_id))
+        await teardown_device(db, await db.get(Device, device_id))
 
     async with session() as db:
         history_row = await db.get(Job, history_id)

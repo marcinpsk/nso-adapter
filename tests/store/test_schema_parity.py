@@ -125,6 +125,13 @@ def _snapshot(engine) -> dict:
                 ("row_outcome", "row_outcome_immutable"),
             )
         }
+        snap["__link_fence_triggers__"] = {
+            (table, name): tuple(trigger)
+            if (trigger := conn.execute(_TRIGGER_SQL, {"table": table, "trigger": f"{table}_{name}"}).one_or_none())
+            else ()
+            for table in ("link_head", "netbox_link")
+            for name in ("seq_monotonic", "never_deleted", "never_truncated")
+        }
         snap["__terminal_carrier_triggers__"] = {
             table: tuple(trigger)
             if (trigger := conn.execute(_TRIGGER_SQL, {"table": table, "trigger": name}).one_or_none())
@@ -220,6 +227,15 @@ def test_alembic_baseline_matches_create_all(pg_provisioner):
             assert trigger, f"missing terminal carrier trigger on {table}"
             assert f"BEFORE UPDATE ON {table}" in trigger[1]
             assert "integrity_constraint_violation" in trigger[3]
+        for (table, name), trigger in ca_snap["__link_fence_triggers__"].items():
+            assert trigger, f"missing link fence trigger {name} on {table}"
+            event, message = {
+                "seq_monotonic": ("UPDATE", "the link sequence may only increase"),
+                "never_deleted": ("DELETE", "link fences are never deleted"),
+                "never_truncated": ("TRUNCATE", "link fences are never deleted"),
+            }[name]
+            assert f"BEFORE {event} ON {table}" in trigger[1]
+            assert message in trigger[3]
         trigger_name, definition, function_name, source = ca_snap["__observation_trigger__"]
         assert trigger_name == "read_observation_immutable"
         assert "BEFORE UPDATE ON read_observation" in definition

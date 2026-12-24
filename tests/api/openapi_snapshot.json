@@ -3033,29 +3033,6 @@
         "title": "DeploymentHeadEvidenceOut",
         "type": "object"
       },
-      "DeviceCreate": {
-        "properties": {
-          "netbox_device_id": {
-            "title": "Netbox Device Id",
-            "type": "integer"
-          },
-          "nso_device_name": {
-            "title": "Nso Device Name",
-            "type": "string"
-          },
-          "nso_instance": {
-            "title": "Nso Instance",
-            "type": "string"
-          }
-        },
-        "required": [
-          "nso_instance",
-          "nso_device_name",
-          "netbox_device_id"
-        ],
-        "title": "DeviceCreate",
-        "type": "object"
-      },
       "DeviceDeploymentEvidenceOut": {
         "additionalProperties": false,
         "properties": {
@@ -3504,6 +3481,31 @@
             ],
             "title": "Last Sync Status"
           },
+          "link_key": {
+            "anyOf": [
+              {
+                "discriminator": {
+                  "mapping": {
+                    "management": "#/components/schemas/ManagementLinkKey",
+                    "provision": "#/components/schemas/ProvisionLinkKey"
+                  },
+                  "propertyName": "kind"
+                },
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ManagementLinkKey"
+                  },
+                  {
+                    "$ref": "#/components/schemas/ProvisionLinkKey"
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Link Key"
+          },
           "mapping_status": {
             "title": "Mapping Status",
             "type": "string"
@@ -3571,34 +3573,6 @@
         "title": "DeviceOut",
         "type": "object"
       },
-      "DevicePatch": {
-        "properties": {
-          "nso_device_name": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Nso Device Name"
-          },
-          "nso_instance": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Nso Instance"
-          }
-        },
-        "title": "DevicePatch",
-        "type": "object"
-      },
       "DeviceProvision": {
         "properties": {
           "address": {
@@ -3618,6 +3592,20 @@
           "device_name": {
             "title": "Device Name",
             "type": "string"
+          },
+          "link_seq": {
+            "anyOf": [
+              {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The plugin's link sequence for this attempt, allocated when the attempt is created and resent on every retry. Required with netbox_device_id and refused without it: it orders the adapter mapping against the link operations of the NetBox device.",
+            "title": "Link Seq"
           },
           "ned_id": {
             "title": "Ned Id",
@@ -3771,6 +3759,8 @@
               "secrets_write_unsupported",
               "sequence_reuse",
               "stale",
+              "link_not_ready",
+              "job_admission_exhausted",
               "vault_error"
             ],
             "title": "Code",
@@ -10097,6 +10087,188 @@
         "title": "LagTopologyOut",
         "type": "object"
       },
+      "LinkControlIn": {
+        "additionalProperties": false,
+        "description": "The full control document; every field is required and replaces the stored one.",
+        "properties": {
+          "attributes": {
+            "items": {
+              "maxLength": 64,
+              "minLength": 1,
+              "type": "string"
+            },
+            "title": "Attributes",
+            "type": "array"
+          },
+          "auto_apply": {
+            "title": "Auto Apply",
+            "type": "boolean"
+          },
+          "oob_ip": {
+            "anyOf": [
+              {
+                "format": "ipvanyaddress",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Oob Ip"
+          },
+          "primary_ip": {
+            "anyOf": [
+              {
+                "format": "ipvanyaddress",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Primary Ip"
+          },
+          "sync_before_apply": {
+            "title": "Sync Before Apply",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "attributes",
+          "auto_apply",
+          "sync_before_apply",
+          "primary_ip",
+          "oob_ip"
+        ],
+        "title": "LinkControlIn",
+        "type": "object"
+      },
+      "LinkFenceOut": {
+        "additionalProperties": false,
+        "properties": {
+          "max_link_seq": {
+            "title": "Max Link Seq",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "max_link_seq"
+        ],
+        "title": "LinkFenceOut",
+        "type": "object"
+      },
+      "LinkIdentityIn": {
+        "additionalProperties": false,
+        "properties": {
+          "nso_device_name": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Nso Device Name",
+            "type": "string"
+          },
+          "nso_instance": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Nso Instance",
+            "type": "string"
+          }
+        },
+        "required": [
+          "nso_instance",
+          "nso_device_name"
+        ],
+        "title": "LinkIdentityIn",
+        "type": "object"
+      },
+      "LinkIn": {
+        "additionalProperties": false,
+        "properties": {
+          "control": {
+            "$ref": "#/components/schemas/LinkControlIn"
+          },
+          "expected_device_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The adapter device id the plugin holds. It never selects a device; it only sets rebound.",
+            "title": "Expected Device Id"
+          },
+          "identity": {
+            "$ref": "#/components/schemas/LinkIdentityIn"
+          },
+          "management_key": {
+            "description": "The plugin management row (M).",
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "title": "Management Key",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "management_key",
+          "identity",
+          "expected_device_id",
+          "control"
+        ],
+        "title": "LinkIn",
+        "type": "object"
+      },
+      "LinkOut": {
+        "additionalProperties": false,
+        "properties": {
+          "control_link_seq": {
+            "description": "Send this value as X-Link-Control-Seq on intent deliveries.",
+            "title": "Control Link Seq",
+            "type": "integer"
+          },
+          "created": {
+            "title": "Created",
+            "type": "boolean"
+          },
+          "device_id": {
+            "title": "Device Id",
+            "type": "integer"
+          },
+          "identity_changed": {
+            "title": "Identity Changed",
+            "type": "boolean"
+          },
+          "link_seq": {
+            "title": "Link Seq",
+            "type": "integer"
+          },
+          "rebound": {
+            "description": "device_id differs from expected_device_id.",
+            "title": "Rebound",
+            "type": "boolean"
+          },
+          "source_epoch": {
+            "title": "Source Epoch",
+            "type": "integer"
+          },
+          "sync_job_id": {
+            "title": "Sync Job Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "device_id",
+          "source_epoch",
+          "link_seq",
+          "control_link_seq",
+          "created",
+          "rebound",
+          "identity_changed",
+          "sync_job_id"
+        ],
+        "title": "LinkOut",
+        "type": "object"
+      },
       "LocalLevelsEntry": {
         "description": "Owned local-levels intent (NX-P4a); an omitted severity = that destination unmanaged.",
         "properties": {
@@ -10754,6 +10926,28 @@
           "carrier"
         ],
         "title": "LogicalIdentityOut",
+        "type": "object"
+      },
+      "ManagementLinkKey": {
+        "additionalProperties": false,
+        "description": "The plugin management row that bound the NetBox device.",
+        "properties": {
+          "kind": {
+            "const": "management",
+            "title": "Kind",
+            "type": "string"
+          },
+          "management_key": {
+            "minimum": 1.0,
+            "title": "Management Key",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "kind",
+          "management_key"
+        ],
+        "title": "ManagementLinkKey",
         "type": "object"
       },
       "NedPackageOut": {
@@ -12227,6 +12421,28 @@
         "title": "ProvisionAttemptEvidence",
         "type": "object"
       },
+      "ProvisionLinkKey": {
+        "additionalProperties": false,
+        "description": "The provision attempt that mapped the NetBox device before its first bind.",
+        "properties": {
+          "kind": {
+            "const": "provision",
+            "title": "Kind",
+            "type": "string"
+          },
+          "provision_attempt_id": {
+            "format": "uuid",
+            "title": "Provision Attempt Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "provision_attempt_id"
+        ],
+        "title": "ProvisionLinkKey",
+        "type": "object"
+      },
       "ProvisionOut": {
         "properties": {
           "job_id": {
@@ -12875,6 +13091,105 @@
           "field"
         ],
         "title": "RelatedSiteOut",
+        "type": "object"
+      },
+      "RetireIn": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_keys": {
+            "description": "The device of N is offboarded only when the key that holds N is one of these (null: no key).",
+            "items": {
+              "anyOf": [
+                {
+                  "discriminator": {
+                    "mapping": {
+                      "management": "#/components/schemas/ManagementLinkKey",
+                      "provision": "#/components/schemas/ProvisionLinkKey"
+                    },
+                    "propertyName": "kind"
+                  },
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/ManagementLinkKey"
+                    },
+                    {
+                      "$ref": "#/components/schemas/ProvisionLinkKey"
+                    }
+                  ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "maxItems": 8,
+            "minItems": 1,
+            "title": "Expected Keys",
+            "type": "array"
+          },
+          "management_key": {
+            "anyOf": [
+              {
+                "maximum": 9223372036854775807,
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The retired management row (M), or null for an orphan retirement.",
+            "title": "Management Key"
+          },
+          "retirement_id": {
+            "description": "The plugin retirement row: the operation id.",
+            "maximum": 9223372036854775807,
+            "minimum": 1,
+            "title": "Retirement Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "retirement_id",
+          "management_key",
+          "expected_keys"
+        ],
+        "title": "RetireIn",
+        "type": "object"
+      },
+      "RetireOut": {
+        "additionalProperties": false,
+        "properties": {
+          "device_id": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Device Id"
+          },
+          "link_seq": {
+            "title": "Link Seq",
+            "type": "integer"
+          },
+          "outcome": {
+            "enum": [
+              "retired",
+              "superseded"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcome",
+          "device_id",
+          "link_seq"
+        ],
+        "title": "RetireOut",
         "type": "object"
       },
       "RoutePolicyASPathEntryOut": {
@@ -13665,56 +13980,6 @@
           "updated_at"
         ],
         "title": "ScopeOut",
-        "type": "object"
-      },
-      "ScopeUpdate": {
-        "properties": {
-          "attributes": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Attributes",
-            "type": "array"
-          },
-          "auto_apply": {
-            "default": false,
-            "title": "Auto Apply",
-            "type": "boolean"
-          },
-          "oob_ip": {
-            "anyOf": [
-              {
-                "format": "ipvanyaddress",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Oob Ip"
-          },
-          "primary_ip": {
-            "anyOf": [
-              {
-                "format": "ipvanyaddress",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Primary Ip"
-          },
-          "sync_before_apply": {
-            "default": true,
-            "title": "Sync Before Apply",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "attributes"
-        ],
-        "title": "ScopeUpdate",
         "type": "object"
       },
       "SecretVerifyOut": {
@@ -16955,70 +17220,6 @@
         "tags": [
           "devices"
         ]
-      },
-      "post": {
-        "operationId": "onboard_device_api_v1_devices_post",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DeviceCreate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeviceOut"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Missing or invalid bearer token"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Request validation failed (envelope shape)"
-          }
-        },
-        "security": [
-          {
-            "_OptionalBearer": []
-          }
-        ],
-        "summary": "Onboard Device",
-        "tags": [
-          "devices"
-        ]
       }
     },
     "/api/v1/devices/by-nso": {
@@ -17244,6 +17445,7 @@
     },
     "/api/v1/devices/{device_id}": {
       "delete": {
+        "description": "Offboard one adapter device by its id: the provision cleanup path (#1937).\n\nThe plugin's management-row delete uses ``DELETE /api/v1/netbox-devices/{id}/link``.",
         "operationId": "offboard_device_api_v1_devices__device_id__delete",
         "parameters": [
           {
@@ -17372,91 +17574,6 @@
           }
         ],
         "summary": "Get Device",
-        "tags": [
-          "devices"
-        ]
-      },
-      "patch": {
-        "operationId": "rekey_device_api_v1_devices__device_id__patch",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "device_id",
-            "required": true,
-            "schema": {
-              "title": "Device Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/DevicePatch"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/DeviceOut"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Missing or invalid bearer token"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Device not found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Request validation failed (envelope shape)"
-          }
-        },
-        "security": [
-          {
-            "_OptionalBearer": []
-          }
-        ],
-        "summary": "Rekey Device",
         "tags": [
           "devices"
         ]
@@ -18422,6 +18539,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -18473,7 +18603,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -18601,6 +18731,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -18652,7 +18795,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -19122,6 +19265,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -19173,7 +19329,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -19436,6 +19592,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -19487,7 +19656,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -19685,6 +19854,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -19736,7 +19918,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -19784,6 +19966,19 @@
               "maximum": 9223372036854775807,
               "minimum": 1,
               "title": "X-Push-Seq",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
               "type": "integer"
             }
           }
@@ -19837,7 +20032,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -19885,6 +20080,19 @@
               "maximum": 9223372036854775807,
               "minimum": 1,
               "title": "X-Push-Seq",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
               "type": "integer"
             }
           }
@@ -19938,7 +20146,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -20055,6 +20263,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -20106,7 +20327,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -20512,6 +20733,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -20563,7 +20797,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -20680,6 +20914,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -20731,7 +20978,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -20995,6 +21242,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -21105,7 +21365,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -21289,81 +21549,6 @@
           }
         ],
         "summary": "Get Scope",
-        "tags": [
-          "scope"
-        ]
-      },
-      "put": {
-        "operationId": "update_scope_api_v1_devices__device_id__scope_put",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "device_id",
-            "required": true,
-            "schema": {
-              "title": "Device Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ScopeUpdate"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ScopeOut"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Missing or invalid bearer token"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Device not found"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Request validation failed (envelope shape)"
-          }
-        },
-        "security": [
-          {
-            "_OptionalBearer": []
-          }
-        ],
-        "summary": "Update Scope",
         "tags": [
           "scope"
         ]
@@ -21658,6 +21843,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -21709,7 +21907,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -21892,6 +22090,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -21943,7 +22154,7 @@
                 }
               }
             },
-            "description": "The device is busy with another operation, X-Push-Seq was reused with a different body or mode / is older than the admitted one, or a delivery conflict refused the push"
+            "description": "The device is busy with another operation, X-Push-Seq was reused with a different body or mode / is older than the admitted one, X-Link-Control-Seq is other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -22128,6 +22339,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -22179,7 +22403,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -22297,6 +22521,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -22348,7 +22585,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -22526,84 +22763,6 @@
         ]
       }
     },
-    "/api/v1/devices/{device_id}/sync-notify": {
-      "post": {
-        "description": "Handle the NetBox plugin's notification that scope or intent changed for this device.\n\nA queued sync job returns 409 with its job id. A running sync job permits a queued\nsuccessor, and jobs of other types do not refuse the notification.",
-        "operationId": "sync_notify_api_v1_devices__device_id__sync_notify_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "device_id",
-            "required": true,
-            "schema": {
-              "title": "Device Id",
-              "type": "integer"
-            }
-          }
-        ],
-        "responses": {
-          "202": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/JobTriggerOut"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Missing or invalid bearer token"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Device not found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "A job of the requested type is already queued for this device"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorEnvelope"
-                }
-              }
-            },
-            "description": "Request validation failed (envelope shape)"
-          }
-        },
-        "security": [
-          {
-            "_OptionalBearer": []
-          }
-        ],
-        "summary": "Sync Notify",
-        "tags": [
-          "actions"
-        ]
-      }
-    },
     "/api/v1/devices/{device_id}/vlan-database": {
       "get": {
         "operationId": "get_vlan_database_api_v1_devices__device_id__vlan_database_get",
@@ -22697,6 +22856,19 @@
               "title": "X-Push-Seq",
               "type": "integer"
             }
+          },
+          {
+            "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+            "in": "header",
+            "name": "X-Link-Control-Seq",
+            "required": true,
+            "schema": {
+              "description": "The device control_link_seq the plugin recorded from its last served link (#1930). REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it.",
+              "maximum": 9223372036854775807,
+              "minimum": 0,
+              "title": "X-Link-Control-Seq",
+              "type": "integer"
+            }
           }
         ],
         "requestBody": {
@@ -22748,7 +22920,7 @@
                 }
               }
             },
-            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, or a delivery conflict refused the push"
+            "description": "X-Push-Seq reused with a different body or mode, or older than the admitted one, X-Link-Control-Seq other than the device's control link sequence, or a delivery conflict refused the push"
           },
           "422": {
             "content": {
@@ -23049,6 +23221,241 @@
         "summary": "Get Job",
         "tags": [
           "jobs"
+        ]
+      }
+    },
+    "/api/v1/netbox-devices/link-fence": {
+      "get": {
+        "description": "Return the highest link sequence any fence holds; the plugin restore advances its sequence above it.",
+        "operationId": "get_link_fence_api_v1_netbox_devices_link_fence_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkFenceOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          }
+        },
+        "security": [
+          {
+            "_OptionalBearer": []
+          }
+        ],
+        "summary": "Get Link Fence",
+        "tags": [
+          "links"
+        ]
+      }
+    },
+    "/api/v1/netbox-devices/{netbox_device_id}/link": {
+      "delete": {
+        "description": "Retire the adapter device of NetBox device N by compare-and-set on the key that holds N.\n\nThe device of N is offboarded when that key is one of ``expected_keys``: ``retired``.\nOtherwise nothing is deleted: ``superseded``, which advances only the management row's\nfence. A retirement with ``management_key`` consults both fences; an orphan retirement\n(null) consults only N's.",
+        "operationId": "delete_link_api_v1_netbox_devices__netbox_device_id__link_delete",
+        "parameters": [
+          {
+            "description": "The NetBox device id (N).",
+            "in": "path",
+            "name": "netbox_device_id",
+            "required": true,
+            "schema": {
+              "description": "The NetBox device id (N).",
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Netbox Device Id",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The plugin's link sequence for this operation (1 \u2026 2^63-1). A value at or below a fence the operation consults is refused as link_stale; an equal value from the same operation replays the stored answer.",
+            "in": "header",
+            "name": "X-Link-Seq",
+            "required": true,
+            "schema": {
+              "description": "The plugin's link sequence for this operation (1 \u2026 2^63-1). A value at or below a fence the operation consults is refused as link_stale; an equal value from the same operation replays the stored answer.",
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "title": "X-Link-Seq",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RetireIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RetireOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "detail.reason names the refusal: link_stale (detail.admitted_link_seq), device_busy or retry"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request validation failed (envelope shape)"
+          }
+        },
+        "security": [
+          {
+            "_OptionalBearer": []
+          }
+        ],
+        "summary": "Delete Link",
+        "tags": [
+          "links"
+        ]
+      },
+      "put": {
+        "description": "Bind management row M to the adapter device of NetBox device N, replace its control and admit a sync.\n\nOne transaction. The target is resolved by owner N and by the NSO identity: create (i),\nadopt an identity without owner (ii), refuse an identity another owner holds (iii, vii),\nreplace control only (iv), rekey the device of N (v), refuse a leftover identity (vi).\nA refused bind advances both fences and keeps the key. ``control_link_seq`` moves only\nwhen the device's binding or control state changed.",
+        "operationId": "put_link_api_v1_netbox_devices__netbox_device_id__link_put",
+        "parameters": [
+          {
+            "description": "The NetBox device id (N).",
+            "in": "path",
+            "name": "netbox_device_id",
+            "required": true,
+            "schema": {
+              "description": "The NetBox device id (N).",
+              "maximum": 2147483647,
+              "minimum": 1,
+              "title": "Netbox Device Id",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The plugin's link sequence for this operation (1 \u2026 2^63-1). A value at or below a fence the operation consults is refused as link_stale; an equal value from the same operation replays the stored answer.",
+            "in": "header",
+            "name": "X-Link-Seq",
+            "required": true,
+            "schema": {
+              "description": "The plugin's link sequence for this operation (1 \u2026 2^63-1). A value at or below a fence the operation consults is refused as link_stale; an equal value from the same operation replays the stored answer.",
+              "maximum": 9223372036854775807,
+              "minimum": 1,
+              "title": "X-Link-Seq",
+              "type": "integer"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LinkIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LinkOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Missing or invalid bearer token"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "detail.reason names the refusal: link_stale (detail.admitted_link_seq), identity_claimed, identity_leftover, active_oob_conflict, device_busy or retry"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Request validation failed (envelope shape)"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "The sync job could not be admitted; nothing was committed and the link stays owed"
+          }
+        },
+        "security": [
+          {
+            "_OptionalBearer": []
+          }
+        ],
+        "summary": "Put Link",
+        "tags": [
+          "links"
         ]
       }
     },

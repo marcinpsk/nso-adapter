@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from tests._secret_discipline import assert_keys_absent, assert_text_free_of
-from tests.conftest import session
+from tests.conftest import other_backend_row_locks, session
 from tests.core.test_action_apply_promotion import _put_vlans
 from tests.core.test_generation_protocol import AUTH
 from tests.core.test_preflight_loop import setup
@@ -389,7 +389,7 @@ async def refused_immediate_promotion(api, monkeypatch):
     response = await api.put(
         f"/api/v1/devices/{device.id}/ip-intent?delete_origin=true",
         json={"addresses": addresses[:2]},
-        headers=AUTH | {"X-Push-Seq": "43"},
+        headers=AUTH | {"X-Push-Seq": "43", "X-Link-Control-Seq": "0"},
     )
     assert response.status_code == 200, response.text
     job_id = await run_next(device.id)
@@ -586,7 +586,6 @@ async def test_confirm_reproduces_bound_skips(adapter_client, monkeypatch, case)
 
 async def test_apply_reads_live_inputs_once_before_projection_lock(adapter_client, monkeypatch):
     import httpx
-    from sqlalchemy import text
 
     from tests.nso.test_apply_send import _client_with
 
@@ -597,16 +596,7 @@ async def test_apply_reads_live_inputs_once_before_projection_lock(adapter_clien
     async def handle(request):
         if request.method == "GET":
             async with session() as db:
-                locks = list(
-                    await db.execute(
-                        text(
-                            "SELECT relation FROM pg_locks WHERE pid != pg_backend_pid() "
-                            "AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
-                            "AND mode IN ('RowShareLock', 'RowExclusiveLock') AND granted"
-                        )
-                    )
-                )
-                assert not locks
+                assert await other_backend_row_locks(db) == []
             reads.append(request)
         return await transport.handle_async_request(request)
 

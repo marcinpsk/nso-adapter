@@ -14,7 +14,6 @@ from nso_adapter.api.actions import (
     action_connect,
     action_detect_drift,
     action_sync,
-    sync_notify,
 )
 from nso_adapter.api.errors import ApiError
 from nso_adapter.store.models import Device, Job, JobStatus, JobType
@@ -318,15 +317,6 @@ async def test_action_connect_enqueues_connect_job(adapter_client):
         job = await db.get(Job, result["job_id"])
         assert job.device_id == device_id
         assert job.job_type == JobType.connect
-
-
-async def test_sync_notify_enqueues_sync_job(adapter_client):
-    """sync_notify enqueues a real job of type sync."""
-    device_id = await _seed_device("actions-notify-01", 1350)
-    async with session() as db:
-        result = await sync_notify(device_id=device_id, db=db)
-        job = await db.get(Job, result["job_id"])
-        assert job.job_type == JobType.sync
 
 
 # ── verify_token (deps.py line 44: wrong token branch) ───────────────────────

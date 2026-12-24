@@ -221,7 +221,7 @@ def test_job_lifecycle_columns_remain_writable(pg_sync_session):
 
 @pytest.mark.anyio
 async def test_offboard_detaches_jobs_without_reclassifying_them(adapter_client):
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.models import Device, Job, JobStatus, JobType
     from tests.conftest import seed_device, session
 
@@ -244,7 +244,7 @@ async def test_offboard_detaches_jobs_without_reclassifying_them(adapter_client)
         history_id, pending_id = history.id, pending.id
 
     async with session() as db:
-        await offboard_device(db, await db.get(Device, device_id))
+        await teardown_device(db, await db.get(Device, device_id))
 
     async with session() as db:
         history = await db.get(Job, history_id)

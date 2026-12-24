@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
@@ -42,6 +43,8 @@ async def _running_job(device_id: int | None, job_type: JobType, *, context: dic
     """A job as the worker head leaves it: started, at attempt 1."""
     async with session() as db:
         job = Job(
+            # A provision job always carries its attempt; the runner fails one without it.
+            provision_attempt_id=uuid4() if job_type is JobType.provision else None,
             job_type=job_type,
             device_id=device_id,
             status=JobStatus.running,
@@ -373,13 +376,13 @@ async def _t15_recovery_terminalize_running() -> tuple[int, int]:
 
 async def _t16_offboard_bulk() -> tuple[None, int]:
     """``core/onboarding.py`` offboard's bulk write — EXEMPT: the device and its jobs part ways."""
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.models import Device
 
     device_id = await seed_device(nso_device_name="inv-t16", netbox_device_id=8316)
     job_id = await _queued_job(device_id, JobType.sync)
     async with session() as db:
-        await offboard_device(db, await db.get(Device, device_id))
+        await teardown_device(db, await db.get(Device, device_id))
     return None, job_id
 
 

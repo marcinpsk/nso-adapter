@@ -89,6 +89,11 @@
     same sequence was already admitted for this stream with a different body or
     a different request mode) and `stale` (409 — the sequence is older than the
     admitted one).
+  - Link (#1930): `link_not_ready` (409 — an intent delivery was formed under another
+    device control state than the adapter holds; see
+    [`X-Link-Control-Seq`](#x-link-control-seq--intent-formed-under-the-current-control)) and
+    `job_admission_exhausted` (503 — the [link](#link) transaction could not admit its sync
+    job; nothing was committed).
   - Request-body validation failures (Pydantic) return the SAME envelope with
     `code=validation_error` and the field errors under
     `error.detail.errors` — FastAPI's default `{"detail": [...]}` shape is
@@ -216,8 +221,32 @@ The header is a DECLARED, required parameter of each of the sixteen endpoints, w
 bounds, and appears in `/openapi.json`; the two out-of-protocol PUTs declare no such
 parameter. The direct-apply families (lacp, switchport) are deliberately claim-less and are
 POSTs, not intent PUTs, so they never reach admission. The two remaining PUTs
-(`/api/v1/config/failover` and `PUT /api/v1/devices/{id}/scope`) are adapter
-configuration rather than intent deliveries and carry no claim either.
+(`/api/v1/config/failover` and `PUT /api/v1/netbox-devices/{id}/link`) are adapter
+configuration and the [link](#link) rather than intent deliveries; the link carries its own
+`X-Link-Seq`.
+
+### `X-Link-Control-Seq` — intent formed under the current control
+
+Every one of the sixteen in-protocol intent PUTs also carries `X-Link-Control-Seq`: the
+`control_link_seq` the plugin recorded from its last served [link](#link) of the device.
+The adapter stores `devices.control_link_seq`: the `X-Link-Seq` of the link that last
+changed the device's binding or control state (scope, settings, management addresses).
+A link that changes nothing leaves it as it was, so it does not refuse intent in flight.
+
+Admission runs in this order, under the device's projection lock:
+
+1. receipt replay detection (above): a replay of an admitted `X-Push-Seq` returns the
+   stored response whatever `X-Link-Control-Seq` it carries, so a takeover that resends
+   a frozen header still replays;
+2. the control check: a new delivery whose `X-Link-Control-Seq` differs from
+   `devices.control_link_seq` answers **409 `link_not_ready`** with
+   `error.detail.control_link_seq` (the adapter's value) and has no effect. The plugin
+   re-forms the delivery from the current link state and keeps the contribution.
+
+The header is **required** (domain `0 … 2^63-1`); an absent or out-of-domain header is a
+**422** at request validation. A device that no link has changed yet holds `0`. The
+preflight with candidate bodies ingests them in a private snapshot that never commits and
+uses that snapshot's own value.
 
 ### Call directions
 
@@ -227,15 +256,13 @@ fire-and-forget notifications whose answers are never read back.
 
 | From | To | What | Phase |
 |------|----|------|-------|
-| plugin → adapter | `POST /api/v1/devices/{id}/sync-notify` | scope/intent changed, sync now (push kicker) | 1+ |
-| plugin → adapter | `POST/PATCH/DELETE /api/v1/devices/...` | onboard, edit mapping, offboard | 1+ |
-| plugin → adapter | `PUT /api/v1/devices/{id}/scope` | push scope on save | 1+ |
+| plugin → adapter | `PUT` and `DELETE /api/v1/netbox-devices/{id}/link`, `GET /api/v1/netbox-devices/link-fence` | bind a management row (identity, control, sync admission), retire its device, read the fence maximum for a restore | 2 |
+| plugin → adapter | `DELETE /api/v1/devices/{id}` | provision cleanup only (#1937) | 1+ |
 | plugin → adapter | `PUT /api/v1/devices/{id}/intent` (+ the per-scope `PUT …/*-intent` family) | **push intent on accept** | 2 |
 | plugin → adapter | `POST /api/v1/devices/{id}/actions/{sync,detect-drift,connect,apply}` | trigger jobs | 1+, `apply` is 2 |
 | operator → adapter | `POST /api/v1/devices/{id}/actions/{retry,abandon}-generation` | clear a blocked deployment generation | 2 |
 | plugin → adapter | `GET /api/v1/devices/{id}/{interfaces,state,intent,intent-summary,scope}` (+ the per-scope read mirrors), `GET /api/v1/jobs/...` | read state | 1+, `intent` is 2 |
 | plugin → adapter | `POST /api/v1/devices/provision`, `GET /api/v1/provision-attempts/{provision_attempt_id}` | provision one attempt and poll its evidence | 1+ |
-| adapter → NetBox | `GET /api/plugins/nso/device-management/` | reconcile mirrored scope (pull) | 1+ |
 | adapter → NetBox | `GET /api/plugins/nso/interface-state/` | **reconcile mirrored intent (pull)** | 2 |
 | adapter → NetBox | `PATCH dcim.Interface` (and create if missing) | write synced attribute values | 1+ |
 | adapter → NSO   | RESTCONF `sync-from`, `compare-config`, `check-sync`, `connect` (`/devices/device`) | Phase 1 NSO surface | 1+ |
@@ -381,11 +408,20 @@ device.
 ### `GET /api/v1/devices` → `200`
 ```json
 [ { "id": 1, "nso_instance": "nso-prod", "nso_device_name": "core-rtr-01",
-    "netbox_device_id": 42, "mapping_status": "mapped",
+    "device_ref": "…", "netbox_device_id": 42, "source_epoch": 1,
+    "mapping_status": "mapped",
     "last_sync_at": "2026-05-20T10:00:00Z", "last_sync_status": "succeeded",
-    "compliance_summary": { "managed_interfaces": 12, "imported": 11,
-                            "changed": 1, "error": 0 } } ]
+    "degraded_surfaces": null,
+    "sync_state_summary": { "managed_interfaces": 12, "imported": 11, "changed": 1, … },
+    "link_key": { "kind": "management", "management_key": 17 } } ]
 ```
+`link_key` is the key of the [link fence](#link) of the device's NetBox id: the plugin
+management row that last bound it (`{"kind": "management", "management_key": <int>}`), the
+provision attempt that mapped it before its first bind
+(`{"kind": "provision", "provision_attempt_id": "<uuid>"}`), or `null` when no operation
+holds it (a device mapped before the link fences, a retired key, or no NetBox id). The
+plugin's orphan pass sends this key as the `expected_keys` of an orphan retirement. The list
+reads every device and its `link_key` from one snapshot.
 
 ### `GET /api/v1/devices/by-nso` → `200 | 404`
 
@@ -414,29 +450,13 @@ with `scope` and `last_job_id`).
 
 `404 not_found` if no device matches `(instance, name)`.
 
-### `POST /api/v1/devices` — onboard
-Request:
-```json
-{ "nso_instance": "nso-prod", "nso_device_name": "core-rtr-01",
-  "netbox_device_id": 42 }
-```
-→ `201` device object (as above). `409 conflict` if the NetBox device or NSO
-device is already onboarded. An `error.detail.reason` of
-`netbox_device_claimed` means another mapping owns the requested NetBox device.
-An `error.detail.reason` of `onboarded_elsewhere` means the requested NSO
-device is linked to a different NetBox device.
-
-This onboard only creates the adapter **mapping row**; it assumes the device node
-already exists in NSO. To create the device *in NSO* and bring it up, use
-`/provision` below.
-
 ### `POST /api/v1/devices/provision` — create the device in NSO + bring it up
 Request:
 ```json
 { "provision_attempt_id": "5f0e6c1a-7d4b-4c3e-9a2f-1b8d6e4c2a90",
   "nso_instance": "nso-prod", "device_name": "core-rtr-01",
   "address": "10.0.0.1", "ned_id": "cisco-ios-cli-6.114:cisco-ios-cli-6.114",
-  "authgroup": "network", "netbox_device_id": 42,
+  "authgroup": "network", "netbox_device_id": 42, "link_seq": 1311,
   "ned_type": "cli", "port": null, "admin_state": "unlocked", "sync": true }
 ```
 `provision_attempt_id` (UUID, required) is the caller's idempotency key. `202` admits one
@@ -448,6 +468,16 @@ The job runs the NSO onboarding sequence: **create** the device node (idempotent
 succeeds with `result.ok = false` and the device stays in NSO for a retry. Read the
 outcome from [the attempt](#get-apiv1provision-attemptsprovision_attempt_id--200--404).
 `422` if `nso_instance` is unknown or `provision_attempt_id` is missing.
+
+`link_seq` (`1 … 2^63-1`) is the plugin's link sequence for this attempt, allocated when the
+attempt is created and sent unchanged on every retry. It is required with `netbox_device_id`
+and refused without it (`422`). The mapping step consults only the
+[link fence](#link) of `netbox_device_id`, as operation `("provision", provision_attempt_id)`:
+a `link_seq` at or below the fence is refused and the step records
+`{"step": "adapter_mapping", "status": "stale", "reason": "link_stale"}` with no mapping; an
+equal `link_seq` from the same attempt is a replay (a re-queued job) and maps nothing again;
+an admitted mapping sets the fence key to the attempt. A replay whose device was deleted
+after its mapping is refused, never recreated.
 
 A retry with the same `provision_attempt_id` and the same body returns that attempt's job
 in any status (`202`, never a second provision). `409 conflict` names the attempt that
@@ -813,47 +843,167 @@ shape, with full carrier validation and result-sensitive digests. Other records 
 existing reader projections. Envelope digests include invalid candidates.
 A missing device returns `404 not_found`; invalid input returns `422 validation_error`.
 
-### `PATCH /api/v1/devices/{id}` — correct the mapping
-Request (any subset):
-```json
-{ "nso_instance": "nso-prod", "nso_device_name": "core-rtr-01" }
-```
-Changing `nso_device_name` or `nso_instance` re-keys the device: stored
-interface mappings and `interface_attr_state` are cleared and rebuilt on the
-next sync; `job` history is retained. → `200` device object. A claimed target
-returns `409 conflict` with an `error.detail.reason` of `identity_claimed`.
-
 ### `DELETE /api/v1/devices/{id}` — offboard
-→ `204`. Removes adapter state for the device. Does **not** modify NetBox.
+→ `204`. Removes adapter state for the device. Does **not** modify NetBox. It takes the
+device's execution claim and answers `409 conflict` with `error.detail.reason =
+"device_claimed"` while another operation holds it. Provision cleanup is its only caller
+(#1937); the plugin retires the device of a management row through
+[`DELETE /api/v1/netbox-devices/{id}/link`](#delete-apiv1netbox-devicesidlink).
 
 ## Scope
 
-Scope source of truth is the NetBox plugin model; the adapter mirrors it.
+Scope source of truth is the NetBox plugin model; the adapter mirrors it. The
+[link](#link) is the only writer of the mirrored scope, the device settings and the
+management addresses.
 
-### `PUT /api/v1/devices/{id}/scope` — set the mirrored scope (+ device settings)
-Request:
+### `GET /api/v1/devices/{id}/scope` → `200`
 ```json
-{ "attributes": ["description", "enabled"],
-  "auto_apply":  false }          // Phase 2; optional, default false
+{ "device_id": 1, "attributes": ["description", "enabled"],
+  "auto_apply": false, "sync_before_apply": true,
+  "updated_at": "2026-05-20T10:05:00Z" }
 ```
-- Empty `attributes` list = device managed but no attributes (effectively
-  paused).
-- `auto_apply` (**Phase 2, M6**): when `true`, every `PUT /devices/{id}/intent`
-  that actually changes intent enqueues an `apply` job inline. The flag is
-  owned by the plugin's `NSODeviceManagement` model (sits next to scope on
-  the same row) and propagates via this PUT + the existing scope
-  reconciler. Phase 1 callers may omit the field; adapter treats missing as
-  `false`.
+`auto_apply` (**Phase 2, M6**): when `true`, every intent PUT that changes intent enqueues
+an `apply` job inline. `updated_at` is the newest attribute time, or the read time when the
+list is empty.
+
+## Link
+
+The plugin's link runner binds one management row (M, the row's primary key) to the
+adapter device of its NetBox device (N), and retires that device when the row moves or is
+deleted (#1930; design: docs/design/adapter-link-job.md in the plugin repository).
+
+**Fences.** Every operation carries `X-Link-Seq` (`1 … 2^63-1`) and an operation identity:
+`("bind", M)`, `("retire", retirement_id)` or `("provision", provision_attempt_id)`. The
+adapter keeps a fence per management row (`LinkHead[M]`) and per NetBox device
+(`NetboxLink[N]`); a database trigger refuses every fence update that does not raise its
+sequence. An operation is refused as **409 `conflict`, `detail.reason = "link_stale"`** (with
+`detail.admitted_link_seq`) when its sequence is at or below a fence it consults; an equal
+sequence from the same operation identity is a **replay** that returns the stored answer with
+no effect; otherwise it advances the fences it consults. A bind consults both fences. A
+retirement with `management_key` consults both; an orphan retirement consults `NetboxLink[N]`
+only; the provision mapping consults `NetboxLink[N]` only. `NetboxLink[N]` also holds the
+**key** of the operation that holds N (see `link_key` above).
+
+**Transaction.** One request is one transaction after the device execution claims: claims
+of the devices it may write, in ascending device id, with a bounded wait (the intent-claim
+wait for a bind, about one second for a retirement); then `LinkHead[M]`, `NetboxLink[N]`, the
+family read fences, the device rows, scope, settings and addresses, and the sync admission
+last. The claims are released inside that transaction. A pass whose targets moved outside
+the held claims, whose device was deleted before its claim, or whose transaction met a lock
+timeout, a deadlock or a statement timeout rolls back, releases every claim and starts again;
+after three passes the answer is `retry`. A device a sync, failover tick, provision or
+teardown holds answers `device_busy`. Both are transient and write nothing.
+
+**Replay and stale first.** Before any claim, a lock-free read of the consulted fences
+answers a replay (the stored answer) or a stale request (`link_stale`). Fences only increase
+and a stored answer never changes for its sequence, so that answer holds; it writes nothing
+and waits for no claim.
+
+**Duration.** One request spends at most **20 s** before its commit: the replay read,
+discovery, the claim wait (the intent-claim wait, 5 s by default, for a bind; about 1 s for a
+retirement), every pass, and every statement, lock wait and connection checkout before the
+COMMIT count against this one budget. When the budget runs out in the transaction, the
+adapter cancels the transaction, then cancels its database backend explicitly
+(`pg_cancel_backend`), so the backend ends at once even when the driver's own cancel
+request is lost. When it runs out in a read before the transaction, that read is
+cancelled. A claim attempt is never cancelled, because its COMMIT would then be in doubt:
+the request stops waiting for it, and the attempt releases the claim it takes when it
+ends. Either way nothing is written, the claims are released and the answer is
+`409 retry`. After the budget come only the driver's close of the cancelled connection (at
+most 2 s), that one cancel call, the claim release, which waits at most 6 s for its claim
+row lock, and the COMMIT of a completed request. The cancel call is bounded at 2 s, but the
+driver's close of a stalled cancel connection can add another 2 s, so it takes at most 4 s.
+So one request takes at most 20 s + 2 s + 4 s + 6 s = 32 s plus one commit. A client must
+set its timeout for the link and the retirement calls above this (the plugin uses 40 s for
+these two calls). The cancel call is best effort: when it fails or passes its bound, the
+answer is still `409 retry`, and a claim the release could not clear is cleared by the
+reaper (below).
+This worst case assumes a free pool connection for the cancel call and the claim release.
+All of these bounds assume that the database answers, on open connections and on the new
+connection that carries a driver's cancel request. When it does not (for example during a
+network partition), a cancelled step can wait until the TCP connection fails; the plugin
+then meets its client timeout, and the fences make its retry safe.
+The explicit cancel assumes direct database connections: a session-mode pooler keeps the
+process id and backend start time across client sessions. A long device history does not shorten this: no statement of the link
+transaction has its own statement bound beyond the family fences of a bind.
+
+A link claim that is still stranded after that (the release met an error) is cleared by the
+next reaper tick (every 5 minutes by default) once it is 120 s old, instead of after the
+cutoff of the job claims.
+
+### `PUT /api/v1/netbox-devices/{id}/link`
+Headers: `X-Link-Seq` (required). Request (every field required, no extra fields):
+```json
+{ "management_key": 17,
+  "identity": { "nso_instance": "nso-prod", "nso_device_name": "core-rtr-01" },
+  "expected_device_id": 5,
+  "control": { "attributes": ["description", "enabled"], "auto_apply": false,
+               "sync_before_apply": true, "primary_ip": "192.0.2.1", "oob_ip": null } }
+```
+The target is resolved by **owner** (the device whose `netbox_device_id` is N) and by
+**identity** (`nso_instance`, `nso_device_name`). `expected_device_id` never selects a
+device; it only sets `rebound`. Only devices owned by N or by nobody are written.
+
+| case | owner N | identity | action |
+|---|---|---|---|
+| i | none | none | create the device of N, epoch 1 |
+| ii | none | device without owner | adopt it |
+| iii | none | device owned by another N | `409 identity_claimed` |
+| iv | D | D | replace control only |
+| v | D | none | rekey D to the identity (epoch + 1, read mirrors and scope cleared) |
+| vi | D | another device without owner | `409 identity_leftover` |
+| vii | D | device owned by another N | `409 identity_claimed` |
+
+Then the control document replaces the scope, the device settings and the management
+addresses, and a `sync` job is admitted (an existing queued sync is the admission).
+`control_link_seq` becomes this `X-Link-Seq` only when the binding (create, adopt, rekey) or
+the control state changed.
 
 → `200`
 ```json
-{ "device_id": 1, "attributes": ["description", "enabled"],
-  "auto_apply": false,
-  "updated_at": "2026-05-20T10:05:00Z" }
+{ "device_id": 5, "source_epoch": 2, "link_seq": 1312, "control_link_seq": 1312,
+  "created": false, "rebound": false, "identity_changed": true, "sync_job_id": 99 }
 ```
+Refusals, all `409 conflict` with `detail.reason`:
+- `identity_claimed`, `identity_leftover`: an operator refusal. It advances both fences,
+  keeps the key, writes no device and is stored for replay.
+- `active_oob_conflict`: the device runs on its stored out-of-band address and the request
+  would replace that address or promote it to primary. Transient; it advances both fences,
+  writes no control and is stored for replay.
+- `link_stale`, `device_busy`, `retry`: see above; nothing is written.
 
-### `GET /api/v1/devices/{id}/scope` → `200`
-Same shape as the `PUT` response.
+`422 validation_error` for a malformed body or an unknown `nso_instance`, before any lock.
+`503 job_admission_exhausted` when the sync job could not be admitted: the whole
+transaction is rolled back, fences included, and the link stays owed.
+
+### `DELETE /api/v1/netbox-devices/{id}/link`
+Headers: `X-Link-Seq` (required). Request:
+```json
+{ "retirement_id": 31, "management_key": 17,
+  "expected_keys": [ { "kind": "management", "management_key": 17 },
+                     { "kind": "provision",
+                       "provision_attempt_id": "5f0e6c1a-7d4b-4c3e-9a2f-1b8d6e4c2a90" } ] }
+```
+`retirement_id` is the operation id. `management_key` is null for an orphan retirement.
+`expected_keys` (1 … 8 entries; `null` stands for "no key") is compared with the key of
+`NetboxLink[N]` (a missing fence reads as no key):
+
+- the key is expected → the device of N is offboarded (if one exists), both consulted fences
+  advance and the key is cleared: `200 {"outcome": "retired", "device_id": 5, "link_seq": 1313}`;
+- otherwise nothing is deleted and only `LinkHead[M]` advances (nothing for an orphan
+  retirement): `200 {"outcome": "superseded", "device_id": null, "link_seq": 1313}`.
+
+`409 conflict` with `detail.reason` `link_stale`, `device_busy` or `retry`. `link_stale`
+means that a consulted fence holds a newer sequence: the retirement is stale and nothing is
+written. It does not mean that N was retired: when the newer fence is `LinkHead[M]`, N can
+keep its device and its key. `422 validation_error` for a malformed body.
+
+### `GET /api/v1/netbox-devices/link-fence` → `200`
+```json
+{ "max_link_seq": 1313 }
+```
+The highest sequence any fence holds (`0` when none). A plugin restore advances its link
+sequence above this value before it opens its deployment gate.
 
 ## Intent (Phase 2)
 
@@ -1025,7 +1175,7 @@ queued job from starting.
 
 | Endpoint | Admission rule |
 |---|---|
-| `actions/sync`, `actions/sync-from-nso`, `actions/detect-drift`, `actions/connect`, and `sync-notify` | Return `409 conflict` only when a queued job of the same requested job type already exists. `error.detail.job_id` identifies that queued job. A running job of that type permits a queued successor. Jobs of other types do not cause this conflict. |
+| `actions/sync`, `actions/sync-from-nso`, `actions/detect-drift`, and `actions/connect` | Return `409 conflict` only when a queued job of the same requested job type already exists. `error.detail.job_id` identifies that queued job. A running job of that type permits a queued successor. Jobs of other types do not cause this conflict. |
 | `actions/force-removal` | Every valid request creates a new removal generation and a new dedicated removal job. The endpoint does not inspect active jobs and does not deduplicate repeated requests, including requests for the same scope. |
 | `actions/apply` | Require `apply_attempt_id` and `preflight_identity`. Revalidate the executable inputs inside a savepoint before admission. A stale identity or an inconclusive live input returns `409 preflight_stale` without promotion. The live input is read once before the projection lock. Replay a completed request when its UUID, device, complete canonical `selected`, and `preflight_identity` match. Return `409 conflict` when the UUID identifies a different request. For a new UUID, evaluate the selection first. If no selected stream is promotable, return the documented `200` no-op without checking active jobs. If at least one stream is promotable, inspect queued and running jobs once. Return `409 conflict` with the first observed job by `(created_at, id)` in `error.detail.job_id` when any exists. Otherwise, promote and enqueue the generation chain. This is a point-in-time check in the device-locked transaction. A later action can enqueue after Apply commits. |
 | `actions/retry-generation` | Return `409 conflict` only when there is no blocked executable head or another barrier action already acted on it. Otherwise, create a fresh dedicated job for the blocked head and return `202`. Existing jobs and successor bindings remain unchanged. Unrelated queued or running jobs do not cause a conflict. The request names the generation to act on; when it is not the current head, the 409 carries `error.detail.head_generation_id` naming the head. |
@@ -1469,23 +1619,6 @@ Malformed AS content in the frozen document returns a 409 `asn_rule_violation`
   "document_digest": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "status": "ready", "refusals": [],
   "diffs": { "device_intent": "interface GigabitEthernet0/1\n description uplink\n!" } }
-```
-
-### `POST /api/v1/devices/{id}/sync-notify`
-**Served by the adapter; called by the plugin** (Django `post_save` on
-`NSODeviceManagement`, and any future scope/intent-changing model) when scope
-or intent changes for this device. Triggers an immediate sync job, so the
-user doesn't have to wait for the next scheduled poll.
-
-It uses the ordinary trigger rule for the `sync` job type. A queued `sync` job
-returns `409 conflict` with that job's id. A running `sync` job permits a queued
-successor. Jobs of other types do not refuse the notification.
-
-This is the **only** plugin → adapter push beyond the standard `/api/v1/*`
-client calls. For the two notifications that run the other way, see *Call
-directions* under §Conventions.
-```json
-{ "job_id": 9 }
 ```
 
 ## Jobs

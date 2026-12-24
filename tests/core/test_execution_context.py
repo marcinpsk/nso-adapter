@@ -66,7 +66,7 @@ async def _put_attrs(client, device_id: int, attributes: list[dict], *, seq: int
     return await client.put(
         f"/api/v1/devices/{device_id}/intent{query}",
         json={"attributes": attributes},
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -74,7 +74,7 @@ async def _put_addresses(client, device_id: int, addresses: list[dict], *, seq: 
     return await client.put(
         f"/api/v1/devices/{device_id}/ip-intent{query}",
         json={"addresses": addresses},
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -95,7 +95,7 @@ async def _put_route_policy(client, device_id: int, members: list[str], *, seq: 
                 }
             ]
         },
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -886,7 +886,7 @@ async def test_the_isis_section_takes_its_owner_streams_context_and_keeps_both_l
         await adapter_client.put(
             f"/api/v1/devices/{device_id}/isis-flex-algo-intent",
             json={"flex_algos": [{"process_tag": "1", "algo_id": 128}]},
-            headers=AUTH | {"X-Push-Seq": "1770"},
+            headers=AUTH | {"X-Push-Seq": "1770", "X-Link-Control-Seq": "0"},
         )
     ).status_code == 200
     assert (await _apply(adapter_client, device_id, {"isis_flex_algo": 1770})).status_code == 202
@@ -900,7 +900,7 @@ async def test_the_isis_section_takes_its_owner_streams_context_and_keeps_both_l
         await adapter_client.put(
             f"/api/v1/devices/{device_id}/isis-interface-intent",
             json={"interfaces": [{"interface_name": "GigabitEthernet0/1", "af": "ipv4", "process_tag": "1"}]},
-            headers=AUTH | {"X-Push-Seq": "1771"},
+            headers=AUTH | {"X-Push-Seq": "1771", "X-Link-Control-Seq": "0"},
         )
     ).status_code == 200
     assert (await _apply(adapter_client, device_id, {"isis": 1771})).status_code == 202
