@@ -11,8 +11,9 @@ from __future__ import annotations
 
 import uuid
 
-from pydantic import BaseModel, IPvAnyAddress
+from pydantic import BaseModel, Field, IPvAnyAddress, model_validator
 
+from nso_adapter.core.link_fence import MAX_LINK_SEQ, MIN_LINK_SEQ
 from nso_adapter.store.models import Job, JobStatus
 
 
@@ -30,6 +31,14 @@ class ProvisionJobParams(BaseModel):
     admin_state: str = "unlocked"
     do_sync: bool = True
     oob_ip: IPvAnyAddress | None = None
+    # The plugin's link sequence for this attempt; it orders the mapping on the NetBox device (#1930).
+    link_seq: int | None = Field(default=None, ge=MIN_LINK_SEQ, le=MAX_LINK_SEQ)
+
+    @model_validator(mode="after")
+    def _mapping_is_fenced(self) -> ProvisionJobParams:
+        if (self.netbox_device_id is None) != (self.link_seq is None):
+            raise ValueError("netbox_device_id and link_seq are given together or not at all")
+        return self
 
 
 class ProvisionResult(BaseModel):

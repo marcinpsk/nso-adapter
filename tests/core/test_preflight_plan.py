@@ -302,7 +302,7 @@ async def test_plan_captures_body_build_errors(adapter_client, monkeypatch):
     response = await adapter_client.put(
         f"/api/v1/devices/{device.id}/logging-intent?store_only=true",
         json={"hosts": [], "local_levels": {"console_severity": "CRITICAL"}},
-        headers=AUTH | {"X-Push-Seq": "41"},
+        headers=AUTH | {"X-Push-Seq": "41", "X-Link-Control-Seq": "0"},
     )
     assert response.status_code == 200
     monkeypatch.setenv("NSO_ADAPTER_LOGGING_LOCAL_LEVELS_WRITE", "0")

@@ -15,6 +15,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select, text
 
+from nso_adapter.core.claim import ClaimRegistration
+from nso_adapter.core.onboarding import ProvisionFence
 from nso_adapter.domain.observation import observe_family
 from nso_adapter.store.models import DbInterface, Device, InterfaceAttrState, ManagedScope
 from tests._secret_discipline import assert_text_free_of
@@ -27,6 +29,11 @@ async def _reject_non_null_netbox_device_ids(db) -> None:
         text("ALTER TABLE devices ADD CONSTRAINT ck_device_test_netbox_id_null CHECK (netbox_device_id IS NULL)")
     )
     await db.commit()
+
+
+def _fence(link_seq: int = 1) -> ProvisionFence:
+    """A fresh provision attempt's fence: the first link operation on its NetBox device."""
+    return ProvisionFence(link_seq, uuid4())
 
 
 # ── onboard_device ───────────────────────────────────────────────────────────
@@ -42,7 +49,7 @@ async def test_onboard_creates_device(adapter_client_with_nso):
 
     async with session() as db:
         with capture_logs() as logs:
-            device = await onboard_device(db, "nso-dev", "core-rtr-01", 42)
+            device = await onboard_device(db, "nso-dev", "core-rtr-01", 42, fence=_fence(), reg=ClaimRegistration())
         assert device.id is not None
         assert device.nso_instance == "nso-dev"
         assert device.nso_device_name == "core-rtr-01"
@@ -62,7 +69,7 @@ async def test_onboard_raises_for_unknown_instance(adapter_client):
     unknown_instance = "placeholder-unknown-onboard-instance"
     async with session() as db:
         with pytest.raises(ValueError, match="not found in config") as caught:
-            await onboard_device(db, unknown_instance, "device-01", 99)
+            await onboard_device(db, unknown_instance, "device-01", 99, fence=_fence(), reg=ClaimRegistration())
 
     assert_chain_free_of(caught.value, [unknown_instance])
 
@@ -85,7 +92,7 @@ async def test_claim_timeout_does_not_repeat_the_nso_device_name(adapter_client_
     try:
         async with session() as db:
             with capture_logs() as logs, pytest.raises(ClaimUnavailableError) as caught:
-                await onboard_device(db, "nso-dev", device_name, 99, reg=ClaimRegistration())
+                await onboard_device(db, "nso-dev", device_name, 99, fence=_fence(), reg=ClaimRegistration())
     finally:
         await release_claim(rival)
 
@@ -105,7 +112,7 @@ async def test_onboard_raises_for_duplicate_netbox_id(adapter_client_with_nso):
 
     async with session() as db:
         with pytest.raises(LookupError, match="already onboarded"):
-            await onboard_device(db, "nso-dev", "new-device", 100)
+            await onboard_device(db, "nso-dev", "new-device", 100, fence=_fence(), reg=ClaimRegistration())
 
 
 async def test_onboard_raises_for_duplicate_nso_device_name(adapter_client_with_nso):
@@ -118,7 +125,7 @@ async def test_onboard_raises_for_duplicate_nso_device_name(adapter_client_with_
 
     async with session() as db:
         with pytest.raises(LookupError, match="already onboarded"):
-            await onboard_device(db, "nso-dev", "taken-name", 201)
+            await onboard_device(db, "nso-dev", "taken-name", 201, fence=_fence(), reg=ClaimRegistration())
 
 
 async def test_claimed_onboard_refusal_names_no_netbox_link(adapter_client_with_nso):
@@ -142,6 +149,7 @@ async def test_claimed_onboard_refusal_names_no_netbox_link(adapter_client_with_
                 "nso-dev",
                 "placeholder-claimed-node",
                 46432,
+                fence=_fence(),
                 reg=ClaimRegistration(run_attempt=1),
             )
 
@@ -167,6 +175,7 @@ async def test_claimed_onboard_reraises_another_integrity_failure(adapter_client
                 "nso-dev",
                 "claimed-onboard-other-constraint",
                 46433,
+                fence=_fence(),
                 reg=ClaimRegistration(run_attempt=1),
             )
 
@@ -189,7 +198,7 @@ async def test_onboard_adopts_unlinked_existing_device(adapter_client_with_nso):
 
     async with session() as db:
         with capture_logs() as logs:
-            device = await onboard_device(db, "nso-dev", "preprovisioned", 77)
+            device = await onboard_device(db, "nso-dev", "preprovisioned", 77, fence=_fence(), reg=ClaimRegistration())
         assert device.id == existing_id  # adopted the SAME row — not a second device
         assert device.netbox_device_id == 77
         assert device.mapping_status == MappingStatus.mapped
@@ -233,7 +242,7 @@ async def test_onboard_existing_adoption_reports_a_late_netbox_conflict(adapter_
 
         db.commit = commit_after_the_target_is_claimed
         with pytest.raises(LookupError, match="NetBox device 78 is already onboarded") as caught:
-            await onboard_device(db, "nso-dev", "existing-adoption-winner", 78)
+            await onboard_device(db, "nso-dev", "existing-adoption-winner", 78, fence=_fence(), reg=ClaimRegistration())
 
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
@@ -260,19 +269,21 @@ async def test_onboard_existing_adoption_reraises_another_integrity_failure(adap
         await _reject_non_null_netbox_device_ids(db)
 
         with pytest.raises(IntegrityError):
-            await onboard_device(db, "nso-dev", "existing-adoption-other-constraint", 79)
+            await onboard_device(
+                db, "nso-dev", "existing-adoption-other-constraint", 79, fence=_fence(), reg=ClaimRegistration()
+            )
 
 
 async def test_onboard_is_idempotent_for_same_link(adapter_client_with_nso):
     """Re-onboarding the same (instance, name) already linked to the SAME netbox_device_id returns
-    the existing row (idempotent no-op), not a 409 — so a re-fired manage signal is safe."""
+    the existing row (idempotent no-op), not a 409 — so a retried provision attempt is safe."""
     from nso_adapter.core.onboarding import onboard_device
     from tests.conftest import seed_device
 
     existing_id = await seed_device(nso_instance="nso-dev", nso_device_name="already-linked", netbox_device_id=55)
 
     async with session() as db:
-        device = await onboard_device(db, "nso-dev", "already-linked", 55)
+        device = await onboard_device(db, "nso-dev", "already-linked", 55, fence=_fence(), reg=ClaimRegistration())
         assert device.id == existing_id
         assert device.netbox_device_id == 55
 
@@ -281,8 +292,7 @@ async def test_onboard_resolves_a_lost_insert_race(adapter_client_with_nso):
     """A concurrent onboard that wins the insert is adopted, not duplicated.
 
     onboard_device checks identity with select-then-insert, so two callers can both find
-    nothing and both insert. The duplicate would be permanent — the scope reconcile keys
-    ownership by netbox_device_id and keeps every row it finds — so the DB constraints decide
+    nothing and both insert. The duplicate would be permanent, so the DB constraints decide
     and the loser re-reads the winner. Simulated by committing the competing row between this
     caller's lookup and its own INSERT, which is exactly what the lost race looks like.
 
@@ -312,7 +322,7 @@ async def test_onboard_resolves_a_lost_insert_race(adapter_client_with_nso):
 
         db.flush = flush_after_a_competing_insert
         with capture_logs() as logs:
-            device = await onboard_device(db, "nso-dev", submitted_name, 91)
+            device = await onboard_device(db, "nso-dev", submitted_name, 91, fence=_fence(), reg=ClaimRegistration())
         assert device.id == winner_id["id"]  # the winner's row, not a second one
     assert_records_free_of(logs, [submitted_name])
 
@@ -347,7 +357,7 @@ async def test_onboard_adopts_an_unlinked_lost_insert_winner(adapter_client_with
 
         db.flush = flush_after_an_unlinked_competing_insert
         with capture_logs() as logs:
-            device = await onboard_device(db, "nso-dev", submitted_name, 190)
+            device = await onboard_device(db, "nso-dev", submitted_name, 190, fence=_fence(), reg=ClaimRegistration())
 
         assert device.id == winner_id["id"]
         assert device.netbox_device_id == 190
@@ -394,7 +404,7 @@ async def test_onboard_reports_a_late_netbox_conflict_after_losing_the_insert(ad
         db.flush = flush_after_an_unlinked_competing_insert
         db.commit = commit_after_the_target_is_claimed
         with pytest.raises(LookupError, match="NetBox device 193 is already onboarded") as caught:
-            await onboard_device(db, "nso-dev", "late-conflict-winner", 193)
+            await onboard_device(db, "nso-dev", "late-conflict-winner", 193, fence=_fence(), reg=ClaimRegistration())
 
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
@@ -427,7 +437,7 @@ async def test_onboard_same_identity_race_reports_identity_refusal(adapter_clien
 
         db.flush = flush_after_a_competing_insert
         with pytest.raises(DeviceIdentityRefused) as caught:
-            await onboard_device(db, "nso-dev", "raced-identity", 191)
+            await onboard_device(db, "nso-dev", "raced-identity", 191, fence=_fence(), reg=ClaimRegistration())
 
     assert caught.value.reason == "onboarded_elsewhere"
     assert str(caught.value) == "The NSO device is already onboarded to a different NetBox device"
@@ -442,7 +452,9 @@ async def test_onboard_new_device_reraises_another_integrity_failure(adapter_cli
         await _reject_non_null_netbox_device_ids(db)
 
         with pytest.raises(IntegrityError):
-            await onboard_device(db, "nso-dev", "new-device-other-constraint", 194)
+            await onboard_device(
+                db, "nso-dev", "new-device-other-constraint", 194, fence=_fence(), reg=ClaimRegistration()
+            )
 
 
 async def test_duplicate_nso_identity_is_rejected_by_the_database(adapter_client_with_nso):
@@ -582,6 +594,38 @@ async def test_rekey_reports_identity_refusal_when_the_target_is_claimed_after_t
     assert_chain_free_of(caught.value, ["rekey-winner", "uq_device_nso_identity"])
 
 
+async def test_rekey_refusal_log_uses_adapter_ids_not_caller_names(adapter_client_with_nso):
+    """The refusal identifies both adapter rows without repeating the requested identity."""
+    from structlog.testing import capture_logs
+
+    from nso_adapter.core.onboarding import DeviceIdentityRefused, rekey_device
+    from tests._secret_discipline import assert_chain_free_of, assert_keys_absent, assert_records_free_of
+    from tests.conftest import seed_device
+
+    # An instance dropped from config still keys stored rows; re-keying one onto nso-dev collides.
+    device_id = await seed_device(
+        nso_instance="nso-retired", nso_device_name="placeholder-stored-node", netbox_device_id=46331
+    )
+    conflicting_id = await seed_device(
+        nso_instance="nso-dev", nso_device_name="placeholder-stored-node", netbox_device_id=46332
+    )
+
+    async with session() as db:
+        device = await db.get(Device, device_id)
+        with capture_logs() as logs, pytest.raises(DeviceIdentityRefused) as caught:
+            await rekey_device(db, device, nso_instance="nso-dev")
+
+    assert_chain_free_of(caught.value, ["placeholder-stored-node"])
+    assert str(caught.value) == "The target NSO identity is already claimed by another device"
+    assert caught.value.reason == "identity_claimed"
+    assert_records_free_of(logs, ["placeholder-stored-node"])
+    refused = [record for record in logs if record["event"] == "device.rekey_refused"]
+    assert refused, "the operator was told nothing"
+    assert refused[0]["device_id"] == device_id
+    assert refused[0]["conflicting_device_id"] == conflicting_id
+    assert_keys_absent(refused[0], ["nso_instance", "nso_device", "nso_device_name"])
+
+
 async def test_rekey_reraises_an_integrity_error_from_another_constraint(adapter_client_with_nso):
     """The try covers the teardown deletes too, so only the identity constraint means a lost race.
 
@@ -600,19 +644,22 @@ async def test_rekey_reraises_an_integrity_error_from_another_constraint(adapter
 
     async with session() as db:
         device = await db.get(Device, device_id)
-        original_commit = db.commit
+        original_flush = db.flush
 
-        async def commit_violating_another_constraint():
-            db.commit = original_commit
+        async def flush_violating_another_constraint():
+            # Only the flush that writes the new identity fails; the fence flush before it passes.
+            if device.nso_device_name != "rekey-other-target":
+                return await original_flush()
+            db.flush = original_flush
             raise IntegrityError("UPDATE devices", {}, _OtherConstraint()) from _OtherConstraint()
 
-        db.commit = commit_violating_another_constraint
+        db.flush = flush_violating_another_constraint
         with pytest.raises(IntegrityError):
             await rekey_device(db, device, nso_device_name="rekey-other-target")
 
 
 async def test_rekey_same_source_is_true_noop(adapter_client_with_nso):
-    """An idempotent source PATCH preserves the generation and read publications."""
+    """An idempotent rekey preserves the generation and read publications."""
     from nso_adapter.core.onboarding import rekey_device
     from nso_adapter.nso.read_outcome import Present
     from nso_adapter.store import outcome_store
@@ -865,7 +912,7 @@ async def test_offboard_cascades_an_apply_stamped_generation(adapter_client_with
     from sqlalchemy import text
 
     from nso_adapter.core.generation import create_generation, note_write
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.apply_attempt_store import begin_apply_attempt, complete_apply_attempt
     from nso_adapter.store.models import DeploymentApplyAttempt, DeploymentGeneration, GenerationMode
     from tests.conftest import seed_device
@@ -906,7 +953,7 @@ async def test_offboard_cascades_an_apply_stamped_generation(adapter_client_with
         ).one()
 
     async with session() as db:
-        await offboard_device(db, await db.get(Device, device_id))
+        await teardown_device(db, await db.get(Device, device_id))
 
     async with session() as db:
         assert await db.get(Device, device_id) is None
@@ -1091,7 +1138,10 @@ async def test_the_PROVISIONED_record_carries_step_names_and_statuses_but_no_ste
                     ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114",
                     authgroup="network",
                     netbox_device_id=int(uuid4().int % 10**8),
+                    link_seq=1,
                     admin_state=submitted_admin_state,
+                    provision_attempt_id=uuid4(),
+                    reg=ClaimRegistration(),
                 )
 
     assert result["ok"] is True
@@ -1147,6 +1197,8 @@ async def test_an_UNLINKED_provision_is_still_correlatable_without_a_device_id(a
                     ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114",
                     authgroup="network",
                     netbox_device_id=None,
+                    provision_attempt_id=uuid4(),
+                    reg=ClaimRegistration(),
                     job_id=4242,
                 )
 
@@ -1194,6 +1246,9 @@ async def test_a_NONFATAL_step_failure_keeps_its_CLASSIFICATION_in_the_record(ad
                     ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114",
                     authgroup="network",
                     netbox_device_id=int(uuid4().int % 10**8),
+                    link_seq=1,
+                    provision_attempt_id=uuid4(),
+                    reg=ClaimRegistration(),
                 )
 
     assert result["ok"] is True  # sync-from is non-fatal

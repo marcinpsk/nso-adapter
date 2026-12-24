@@ -246,51 +246,24 @@ def safe_generic_conflicts(api_error):
     except DeviceIdentityRefused as exc:
         # ok: nso-api-conflict-handler-contract
         refused = api_error(409, "conflict", str(exc), {"reason": exc.reason})
-    except LookupError:
-        # ok: nso-api-conflict-handler-contract
-        refused = api_error(
-            409,
-            "conflict",
-            _NETBOX_DEVICE_CLAIMED_MESSAGE,
-            {"reason": "netbox_device_claimed"},
-        )
     except ValueError:
         refused = api_error(422, "validation_error", "Unknown instance")
 
-    try:
-        rekey()
-    except LookupError:
-        # ok: nso-api-conflict-handler-contract
-        refused = api_error(
-            409,
-            "conflict",
-            _DEVICE_IDENTITY_CLAIMED_MESSAGE,
-            {"reason": "identity_claimed"},
-        )
 
-
-def safe_bound_generic_conflicts(api_error):
+def authored_lookup_conflict(api_error):
+    # ruleid: nso-api-conflict-handler-contract
     try:
         onboard()
-    except LookupError as exc:
-        # ok: nso-api-conflict-handler-contract
-        refused = api_error(
-            409,
-            "conflict",
-            _NETBOX_DEVICE_CLAIMED_MESSAGE,
-            {"reason": "netbox_device_claimed"},
-        )
+    except LookupError:
+        refused = api_error(409, "conflict", _NETBOX_DEVICE_CLAIMED_MESSAGE, {"reason": "netbox_device_claimed"})
 
+
+def bound_authored_lookup_conflict(api_error):
+    # ruleid: nso-api-conflict-handler-contract
     try:
         rekey()
     except LookupError as exc:
-        # ok: nso-api-conflict-handler-contract
-        refused = api_error(
-            409,
-            "conflict",
-            _DEVICE_IDENTITY_CLAIMED_MESSAGE,
-            {"reason": "identity_claimed"},
-        )
+        refused = api_error(409, "conflict", _DEVICE_IDENTITY_CLAIMED_MESSAGE, {"reason": "identity_claimed"})
 
 
 def bound_string_conflict(api_error):

@@ -39,7 +39,7 @@ async def _put_routes(client, device_id: int, routes: list[dict], *, seq: int, q
     return await client.put(
         f"/api/v1/devices/{device_id}/static-route-intent{query}",
         json={"routes": routes, "deleted_routes": [] if deleted is None else deleted},
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -47,7 +47,7 @@ async def _put_vlans(client, device_id: int, vids: list[int], *, seq: int, query
     return await client.put(
         f"/api/v1/devices/{device_id}/vlan-intent{query}",
         json={"vlans": [{"vlan_id": vid, "name": f"vlan-{vid}"} for vid in vids]},
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -55,7 +55,7 @@ async def _put_snmp(client, device_id: int, labels: list[str], *, seq: int, quer
     return await client.put(
         f"/api/v1/devices/{device_id}/snmp-intent{query}",
         json={"communities": [{"label": label, "vault_ref": f"kv/snmp#{label}", "access": "ro"} for label in labels]},
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -63,7 +63,7 @@ async def _put_bgp(client, device_id: int, remote_as: str, *, seq: int, query: s
     return await client.put(
         f"/api/v1/devices/{device_id}/bgp-intent{query}",
         json={"routers": [_bgp_router(remote_as)]},
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -71,7 +71,7 @@ async def _put_interface_attrs(client, device_id: int, value: str, *, seq: int, 
     return await client.put(
         f"/api/v1/devices/{device_id}/intent{query}",
         json={"attributes": [{"interface": "GigabitEthernet0/1", "attribute": "description", "intent_value": value}]},
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -83,7 +83,7 @@ async def _put_svis(client, device_id: int, vlan_ids: list[int], *, seq: int, qu
                 {"interface_name": f"Vlan{vlan_id}", "vlan_id": vlan_id, "type": "svi"} for vlan_id in vlan_ids
             ]
         },
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -754,7 +754,7 @@ async def test_mixed_generation_executes_interface_section_from_its_document(ada
     addresses = await adapter_client.put(
         f"/api/v1/devices/{device_id}/ip-intent?store_only=true",
         json={"addresses": [{"interface": "GigabitEthernet0/1", "address": "198.18.10.1/30", "family": "ipv4"}]},
-        headers=AUTH | {"X-Push-Seq": "6574"},
+        headers=AUTH | {"X-Push-Seq": "6574", "X-Link-Control-Seq": "0"},
     )
     assert addresses.status_code == 200, addresses.text
     routes = await _put_routes(
@@ -824,7 +824,7 @@ async def test_interface_config_generation_records_creation_time_attribute_eligi
                 {"interface": "GigabitEthernet0/1", "attribute": "enabled", "intent_value": True},
             ]
         },
-        headers=AUTH | {"X-Push-Seq": "6581"},
+        headers=AUTH | {"X-Push-Seq": "6581", "X-Link-Control-Seq": "0"},
     )
     assert stored.status_code == 200, stored.text
     async with session() as db:
@@ -1618,7 +1618,7 @@ async def test_apply_routes_a_store_only_scalar_clear_through_replacement(adapte
     initial = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent?store_only=true",
         json={"vlans": [{"vlan_id": 10, "name": "managed"}]},
-        headers=AUTH | {"X-Push-Seq": str(initial_seq)},
+        headers=AUTH | {"X-Push-Seq": str(initial_seq), "X-Link-Control-Seq": "0"},
     )
     assert initial.status_code == 200, initial.text
     assert (await _apply(adapter_client, device_id, {"vlan": initial_seq})).status_code == 202
@@ -1628,7 +1628,7 @@ async def test_apply_routes_a_store_only_scalar_clear_through_replacement(adapte
     cleared = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent?store_only=true",
         json={"vlans": [{"vlan_id": 10, "name": ""}]},
-        headers=AUTH | {"X-Push-Seq": str(clear_seq)},
+        headers=AUTH | {"X-Push-Seq": str(clear_seq), "X-Link-Control-Seq": "0"},
     )
     assert cleared.status_code == 200, cleared.text
 
@@ -2102,7 +2102,7 @@ async def test_action_apply_refuses_detach_combined_with_replacement_work(adapte
     first = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent?store_only=true",
         json={"vlans": [{"vlan_id": 10, "name": "managed"}, {"vlan_id": 20, "name": "removed"}]},
-        headers=AUTH | {"X-Push-Seq": "5201"},
+        headers=AUTH | {"X-Push-Seq": "5201", "X-Link-Control-Seq": "0"},
     )
     assert first.status_code == 200, first.text
     assert (await _apply(adapter_client, device_id, {"vlan": 5201})).status_code == 202
@@ -2112,7 +2112,7 @@ async def test_action_apply_refuses_detach_combined_with_replacement_work(adapte
     second = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent?store_only=true",
         json={"vlans": [{"vlan_id": 10, "name": ""}]},
-        headers=AUTH | {"X-Push-Seq": "5202"},
+        headers=AUTH | {"X-Push-Seq": "5202", "X-Link-Control-Seq": "0"},
     )
     assert second.status_code == 200, second.text
 
@@ -2240,7 +2240,7 @@ async def test_interface_promotion_keeps_an_interface_a_replacement_retains(adap
                 {"interface": "Gi0/2", "address": "198.18.11.5/30", "family": "ipv4"},
             ]
         },
-        headers=AUTH | {"X-Push-Seq": "4911"},
+        headers=AUTH | {"X-Push-Seq": "4911", "X-Link-Control-Seq": "0"},
     )
     assert seeded.status_code == 200, seeded.text
 
@@ -2275,7 +2275,7 @@ async def test_action_apply_accepts_ip_stream_that_executes_from_interface_docum
                 {"interface": "Gi0/2", "address": "198.18.10.5/30", "family": "ipv4"},
             ]
         },
-        headers=AUTH | {"X-Push-Seq": "4901"},
+        headers=AUTH | {"X-Push-Seq": "4901", "X-Link-Control-Seq": "0"},
     )
     assert first.status_code == 200, first.text
 
@@ -2878,7 +2878,7 @@ async def _put_ip(client, device_id: int, addresses: list[dict], *, seq: int):
     return await client.put(
         f"/api/v1/devices/{device_id}/ip-intent?store_only=true",
         json={"addresses": addresses},
-        headers=AUTH | {"X-Push-Seq": str(seq)},
+        headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -3565,7 +3565,7 @@ async def test_a_companion_apply_generation_carries_the_removal_authority_on_a_d
     isis = await adapter_client.put(
         f"/api/v1/devices/{device_id}/isis-interface-intent",
         json={"interfaces": [{"interface_name": "Gi0/9", "af": "ipv4"}]},
-        headers=AUTH | {"X-Push-Seq": "7701"},
+        headers=AUTH | {"X-Push-Seq": "7701", "X-Link-Control-Seq": "0"},
     )
     assert isis.status_code == 200, isis.text
     isis_generation = (await _generations(device_id))[-1]
@@ -3672,7 +3672,7 @@ async def test_a_switching_apply_composes_the_authorized_isis_fragment_only(adap
     isis = await adapter_client.put(
         f"/api/v1/devices/{device_id}/isis-interface-intent",
         json={"interfaces": [{"interface_name": "Gi0/1", "af": "ipv4"}]},
-        headers=AUTH | {"X-Push-Seq": "8801"},
+        headers=AUTH | {"X-Push-Seq": "8801", "X-Link-Control-Seq": "0"},
     )
     assert isis.status_code == 200, isis.text
     preview = await preflight_and_apply(adapter_client, device_id, {"isis": 8801}, preflight_only=True)
@@ -3684,7 +3684,7 @@ async def test_a_switching_apply_composes_the_authorized_isis_fragment_only(adap
     later_isis = await adapter_client.put(
         f"/api/v1/devices/{device_id}/isis-interface-intent?store_only=true",
         json={"interfaces": [{"interface_name": "Gi0/2", "af": "ipv4"}]},
-        headers=AUTH | {"X-Push-Seq": "8802"},
+        headers=AUTH | {"X-Push-Seq": "8802", "X-Link-Control-Seq": "0"},
     )
     assert later_isis.status_code == 200, later_isis.text
     assert (await _prepare(adapter_client, device_id, "lag", {"L2": [2]}, query="?store_only=true")).status_code == 200
@@ -3905,14 +3905,14 @@ async def test_an_unrelated_producer_composes_the_authorized_switching_fragment(
     flex = await adapter_client.put(
         f"/api/v1/devices/{device_id}/isis-flex-algo-intent?store_only=true",
         json={"flex_algos": [{"process_tag": "1", "algo_id": 128}]},
-        headers=AUTH | {"X-Push-Seq": "9901"},
+        headers=AUTH | {"X-Push-Seq": "9901", "X-Link-Control-Seq": "0"},
     )
     assert flex.status_code == 200, flex.text
 
     isis = await adapter_client.put(
         f"/api/v1/devices/{device_id}/isis-interface-intent",
         json={"interfaces": [{"interface_name": "Gi0/1", "af": "ipv4"}]},
-        headers=AUTH | {"X-Push-Seq": "9902"},
+        headers=AUTH | {"X-Push-Seq": "9902", "X-Link-Control-Seq": "0"},
     )
     assert isis.status_code == 200, isis.text
 
@@ -3937,7 +3937,7 @@ async def test_an_unrelated_producer_composes_the_authorized_switching_fragment(
     successor = await adapter_client.put(
         f"/api/v1/devices/{device_id}/isis-interface-intent",
         json={"interfaces": [{"interface_name": "Gi0/2", "af": "ipv4"}]},
-        headers=AUTH | {"X-Push-Seq": "9903"},
+        headers=AUTH | {"X-Push-Seq": "9903", "X-Link-Control-Seq": "0"},
     )
     assert successor.status_code == 200, successor.text
     later = (await _generations(device_id))[-1]
@@ -3988,7 +3988,9 @@ async def test_bgp_notation_change_with_router_id_clear_promotes_replacement(ada
     endpoint = f"/api/v1/devices/{device_id}/bgp-intent?store_only=true"
     for seq, asn, router_id in [(1, old_asn, "198.18.0.1"), (2, new_asn, None)]:
         response = await adapter_client.put(
-            endpoint, json={"routers": [{"asn": asn, "router_id": router_id}]}, headers=AUTH | {"X-Push-Seq": str(seq)}
+            endpoint,
+            json={"routers": [{"asn": asn, "router_id": router_id}]},
+            headers=AUTH | {"X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
         )
         assert_text_free_of(response.text, ["placeholder-device"])
         assert response.status_code == 200

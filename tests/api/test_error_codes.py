@@ -148,10 +148,10 @@ def _caller_keyed_locations(models: Iterable[type[BaseModel]]) -> tuple[set[tupl
 async def test_request_validation_error_uses_envelope(adapter_client):
     """A Pydantic body-validation failure must return the documented envelope,
     not FastAPI's default ``{"detail": [...]}`` shape."""
-    resp = await adapter_client.post(
-        "/api/v1/devices",
-        json={"netbox_device_id": "not-an-int"},
-        headers=AUTH,
+    resp = await adapter_client.put(
+        "/api/v1/netbox-devices/10/link",
+        json={"management_key": "not-an-int"},
+        headers={**AUTH, "X-Link-Seq": "1"},
     )
     assert resp.status_code == 422
     body = resp.json()

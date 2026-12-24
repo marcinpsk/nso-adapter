@@ -212,7 +212,7 @@ async def test_delete_origin_is_inert_in_static_route_receipt_identity(
         "routes": [],
         "deleted_routes": [{"route_id": 7, "triples": [entry(A)], "unverified": False}],
     }
-    headers = AUTH | {"X-Push-Seq": "9001"}
+    headers = AUTH | {"X-Push-Seq": "9001", "X-Link-Control-Seq": "0"}
 
     first = await adapter_client.put(url + first_query, json=body, headers=headers)
     replay = await adapter_client.put(url + replay_query, json=body, headers=headers)

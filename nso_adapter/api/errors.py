@@ -72,6 +72,10 @@ ErrorCode = Literal[
     # re-delivered with a different body, and a sequence older than the admitted one.
     "sequence_reuse",
     "stale",
+    # The intent was formed under another device control state than the adapter holds (#1930).
+    "link_not_ready",
+    # The link transaction could not admit its sync job; nothing was committed (#1930).
+    "job_admission_exhausted",
     "vault_error",
 ]
 
@@ -152,9 +156,9 @@ def api_error(
 
 
 def push_conflict_error(code: str, message: str, detail: dict | None = None) -> ApiError:
-    """Map a receipt-admission refusal (#1522 §G2) onto the wire.
+    """Map a receipt-admission refusal (#1522 §G2, #1930) onto the wire.
 
-    Here, not at the endpoints: both codes are written out literally in ONE place, which is
+    Here, not at the endpoints: every code is written out literally in ONE place, which is
     what keeps every code greppable (``test_call_site_codes_are_subset_of_error_codes``
     forbids a dynamic code argument) and what stops the twelve endpoints that join the
     protocol from each spelling the mapping out again.
@@ -163,6 +167,8 @@ def push_conflict_error(code: str, message: str, detail: dict | None = None) -> 
         return api_error(409, "sequence_reuse", message, detail)
     if code == "stale":
         return api_error(409, "stale", message, detail)
+    if code == "link_not_ready":
+        return api_error(409, "link_not_ready", message, detail)
     raise ValueError(f"unknown push-admission code {code!r}")
 
 
@@ -382,6 +388,7 @@ RESP_409_PUSH_SEQ: ResponseSpec = {
         **_ENVELOPE_SCHEMA,
         "description": (
             "X-Push-Seq reused with a different body or mode, or older than the admitted one, "
+            "X-Link-Control-Seq other than the device's control link sequence, "
             "or a delivery conflict refused the push"
         ),
     }
@@ -395,8 +402,8 @@ RESP_409_PUSH_SEQ_OR_DEVICE_BUSY: ResponseSpec = {
         **_ENVELOPE_SCHEMA,
         "description": (
             "The device is busy with another operation, X-Push-Seq was reused with a "
-            "different body or mode / is older than the admitted one, or a delivery conflict "
-            "refused the push"
+            "different body or mode / is older than the admitted one, X-Link-Control-Seq is "
+            "other than the device's control link sequence, or a delivery conflict refused the push"
         ),
     }
 }

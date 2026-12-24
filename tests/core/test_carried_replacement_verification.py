@@ -66,7 +66,7 @@ async def test_carried_replacement_refuses_unverified_mixed_stream_commit(adapte
         response = await adapter_client.put(
             f"/api/v1/devices/{device_id}/vlan-intent?store_only=true&delete_origin=true",
             json={"vlans": []},
-            headers=AUTH | {"X-Push-Seq": "2"},
+            headers=AUTH | {"X-Push-Seq": "2", "X-Link-Control-Seq": "0"},
         )
     else:
         response = await _put_vlans(adapter_client, device_id, [20], seq=2, query="?store_only=true")

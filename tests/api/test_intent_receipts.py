@@ -39,7 +39,7 @@ async def push_vlan(client, device_id: int, seq: int, vlans: list[int]):
     return await client.put(
         f"/api/v1/devices/{device_id}/vlan-intent",
         json={"vlans": [{"vlan_id": v, "name": f"v{v}"} for v in vlans]},
-        headers={**AUTH, "X-Push-Seq": str(seq)},
+        headers={**AUTH, "X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -47,7 +47,7 @@ async def push_static(client, device_id: int, seq: int, routes: list[dict]):
     return await client.put(
         f"/api/v1/devices/{device_id}/static-route-intent",
         json={"routes": routes, "deleted_routes": []},
-        headers={**AUTH, "X-Push-Seq": str(seq)},
+        headers={**AUTH, "X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
     )
 
 
@@ -95,13 +95,13 @@ async def test_o2b_9_the_receipt_reports_the_mode_it_was_admitted_under(adapter_
     resp = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent?store_only=true",
         json={"vlans": []},
-        headers={**AUTH, "X-Push-Seq": "3"},
+        headers={**AUTH, "X-Push-Seq": "3", "X-Link-Control-Seq": "0"},
     )
     assert resp.status_code == 200
     backfill = await adapter_client.put(
         f"/api/v1/devices/{device_id}/static-route-intent?backfill_only=true",
         json={"routes": [entry(A, route_id=4242)], "deleted_routes": []},
-        headers={**AUTH, "X-Push-Seq": "4"},
+        headers={**AUTH, "X-Push-Seq": "4", "X-Link-Control-Seq": "0"},
     )
     assert backfill.status_code == 200
 
@@ -202,7 +202,7 @@ async def test_o2b_9_the_receipt_names_the_generation_its_push_authorized(adapte
     store_only = await adapter_client.put(
         f"/api/v1/devices/{device_id}/static-route-intent?store_only=true",
         json={"routes": [entry(A, route_id=4243)], "deleted_routes": []},
-        headers={**AUTH, "X-Push-Seq": "22"},
+        headers={**AUTH, "X-Push-Seq": "22", "X-Link-Control-Seq": "0"},
     )
     assert store_only.status_code == 200
 
@@ -227,7 +227,7 @@ async def test_receipt_held_route_id_still_counts_toward_the_maximum(adapter_cli
     deleted = await adapter_client.put(
         f"/api/v1/devices/{device_id}/static-route-intent?store_only=true",
         json={"routes": [], "deleted_routes": [deletion]},
-        headers={**AUTH, "X-Push-Seq": "1"},
+        headers={**AUTH, "X-Push-Seq": "1", "X-Link-Control-Seq": "0"},
     )
     assert deleted.status_code == 200, deleted.text
     assert await read_intent(device_id) == []

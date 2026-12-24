@@ -9,10 +9,12 @@ import json
 from ipaddress import ip_address
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
+from uuid import uuid4
 
 import httpx
 import pytest
 
+from nso_adapter.core.claim import ClaimRegistration
 from nso_adapter.nso.client import NsoClient
 from tests.conftest import session
 
@@ -97,6 +99,8 @@ async def test_provision_ip_objects_reach_nso_as_canonical_strings(monkeypatch):
         ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114",
         authgroup="placeholder-authgroup",
         do_sync=False,
+        provision_attempt_id=uuid4(),
+        reg=ClaimRegistration(),
     )
 
     assert result["ok"] is True
@@ -124,6 +128,9 @@ async def test_provision_happy_path(adapter_client_with_nso):
                 ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114",
                 authgroup="network",
                 netbox_device_id=99,
+                link_seq=1,
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
 
     assert res["ok"] is True
@@ -161,6 +168,8 @@ async def test_provision_derives_netconf_transport_from_ned_id(adapter_client_wi
                 address=ip_address("10.0.0.9"),
                 ned_id="juniper-junos-nc-4.19:juniper-junos-nc-4.19",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
     assert res["ok"] is True
     _, kwargs = client.create_device.call_args
@@ -185,6 +194,8 @@ async def test_provision_rejects_transport_contradicting_ned_id(adapter_client_w
                     ned_id="juniper-junos-nc-4.19",
                     authgroup="network",
                     ned_type="cli",
+                    provision_attempt_id=uuid4(),
+                    reg=ClaimRegistration(),
                 )
     client.create_device.assert_not_awaited()
 
@@ -202,6 +213,8 @@ async def test_provision_idempotent_existing_device(adapter_client_with_nso):
                 address=ip_address("198.18.0.1"),
                 ned_id="x",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
     assert res["ok"] is True
     assert _steps(res)["create"] == "exists"
@@ -221,6 +234,8 @@ async def test_provision_aborts_on_create_failure(adapter_client_with_nso):
                 address=ip_address("198.18.0.1"),
                 ned_id="x",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
     assert res["ok"] is False
     assert _steps(res)["create"] == "failed"
@@ -240,6 +255,8 @@ async def test_provision_aborts_on_fetch_host_keys_failure(adapter_client_with_n
                 address=ip_address("198.18.0.1"),
                 ned_id="x",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
     assert res["ok"] is False
     s = _steps(res)
@@ -281,6 +298,9 @@ async def test_oob_bootstrap_fetch_failure_preserves_mapping_without_seeding(ada
                 authgroup="network",
                 netbox_device_id=999,
                 oob_ip=ip_address("192.0.2.5"),
+                link_seq=1,
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
 
     assert res["ok"] is False
@@ -310,6 +330,8 @@ async def test_provision_unlocks_before_fetch_host_keys(adapter_client_with_nso)
                 address=ip_address("198.18.0.1"),
                 ned_id="x",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
     # The client AsyncMock records every onboarding call in order — no separate parent Mock
     # needed: assert the unlock (set_admin_state) precedes fetch_host_keys.
@@ -331,6 +353,9 @@ async def test_provision_sync_failure_is_nonfatal(adapter_client_with_nso):
                 ned_id="x",
                 authgroup="network",
                 netbox_device_id=77,
+                link_seq=1,
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
     assert res["ok"] is True  # sync-from failure does not block onboarding
     assert _steps(res)["sync_from"] == "failed"
@@ -351,6 +376,8 @@ async def test_provision_unknown_instance_raises(adapter_client):
                 address=ip_address("198.18.0.1"),
                 ned_id="x",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
 
     assert_chain_free_of(caught.value, [unknown_instance])
@@ -376,6 +403,8 @@ async def test_provision_retries_fetch_host_keys_once(adapter_client_with_nso):
                 address=ip_address("198.18.0.1"),
                 ned_id="x",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
     assert res["ok"] is True
     assert _steps(res)["fetch_host_keys"] == "ok"
@@ -401,6 +430,8 @@ async def test_provision_fetch_host_keys_fails_after_one_retry(adapter_client_wi
                 address=ip_address("198.18.0.1"),
                 ned_id="x",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
     assert res["ok"] is False
     assert _steps(res)["fetch_host_keys"] == "failed"
@@ -427,6 +458,8 @@ async def test_provision_retries_sync_from_once(adapter_client_with_nso):
                 address=ip_address("198.18.0.1"),
                 ned_id="x",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
     assert _steps(res)["sync_from"] == "ok"
     assert client.sync_from.await_count == 2

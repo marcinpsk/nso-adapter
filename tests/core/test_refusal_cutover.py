@@ -48,7 +48,7 @@ from nso_adapter.store.models import (
 from tests._secret_discipline import assert_records_free_of, assert_text_free_of
 from tests.api.evidence import valid_projection
 from tests.collection_coverage_helpers import exported_sections
-from tests.conftest import push_seq, seed_device, session
+from tests.conftest import other_backend_row_locks, push_seq, seed_device, session
 from tests.core.test_action_apply_promotion import _apply, _put_routes
 from tests.core.test_generation_protocol import AUTH, generations, job_row, put_vlans, seed_settings
 from tests.core.test_static_route_removal import SrFake
@@ -136,16 +136,7 @@ class HistoryTransport(RuntimeTransport):
             if self.post_commit_reads == self.history_read_number:
                 async with session() as db:
                     await db.execute(text("SELECT pg_stat_clear_snapshot()"))
-                    self.history_locks = list(
-                        await db.execute(
-                            text(
-                                "SELECT c.relname, l.mode FROM pg_locks l JOIN pg_class c ON c.oid = l.relation "
-                                "WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) "
-                                "AND l.pid != pg_backend_pid() AND l.granted "
-                                "AND l.mode IN ('RowShareLock', 'RowExclusiveLock')"
-                            )
-                        )
-                    )
+                    self.history_locks = await other_backend_row_locks(db)
                 if self.history_error == "transport":
                     raise httpx.ReadError(CANARY, request=request)
                 if self.history_error == "http":

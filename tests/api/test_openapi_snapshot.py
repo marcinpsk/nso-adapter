@@ -308,6 +308,8 @@ def test_no_integer_bound_loses_precision(openapi_schema):
         ("nso_adapter.api.settlement_observation", "SettlementObservationIn", "after_settle_seq"),
         ("nso_adapter.api.lag_config", "LagConfigApplyRequest", "source_revision"),
         ("nso_adapter.api.vlan", "SwitchportApplyRequest", "source_revision"),
+        ("nso_adapter.api.netbox_links", "LinkIn", "management_key"),
+        ("nso_adapter.api.netbox_links", "RetireIn", "retirement_id"),
     ],
 )
 def test_wide_integer_fields_publish_their_model_bounds(openapi_schema, module, model, field):
@@ -348,7 +350,6 @@ def test_action_conflict_descriptions_match_their_admission_rules(openapi_schema
         "/api/v1/devices/{device_id}/actions/sync-from-nso",
         "/api/v1/devices/{device_id}/actions/detect-drift",
         "/api/v1/devices/{device_id}/actions/connect",
-        "/api/v1/devices/{device_id}/sync-notify",
     )
     for path in trigger_paths:
         assert openapi_schema["paths"][path]["post"]["responses"]["409"]["description"] == queued_action

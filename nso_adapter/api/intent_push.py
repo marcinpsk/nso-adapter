@@ -48,6 +48,17 @@ _PUSH_SEQ_HEADER = Header(
     ),
 )
 
+_LINK_CONTROL_SEQ_HEADER = Header(
+    alias="X-Link-Control-Seq",
+    ge=0,
+    le=MAX_PUSH_SEQ,
+    description=(
+        "The device control_link_seq the plugin recorded from its last served link (#1930). "
+        "REQUIRED on every in-protocol intent PUT. A new delivery under another value is a 409 "
+        "link_not_ready with no effect; a replay of an admitted X-Push-Seq ignores it."
+    ),
+)
+
 #: The one stream that implements ``?backfill_only=true`` (#1503 §4.4). Any other in-protocol
 #: delivery carrying the flag is refused: silently running it as an ordinary full-replace is
 #: precisely the before-image destruction the mode exists to prevent.
@@ -57,6 +68,7 @@ BACKFILL_ONLY_STREAM = "static_route"
 async def get_intent_delivery(
     request: Request,
     x_push_seq: Annotated[int, _PUSH_SEQ_HEADER],
+    x_link_control_seq: Annotated[int, _LINK_CONTROL_SEQ_HEADER],
 ) -> IntentDelivery:
     """Return this request's delivery: the stream it lands in and what identifies it.
 
@@ -104,6 +116,7 @@ async def get_intent_delivery(
             delete_origin=DELETE_ORIGIN.get(),
             backfill_only=BACKFILL_ONLY.get(),
         ),
+        control_link_seq=x_link_control_seq,
     )
 
 
@@ -113,6 +126,7 @@ async def admit_or_replay(db: AsyncSession, device_id: int, delivery: IntentDeli
     ``None`` means "do the work". A refusal raises the wire error; a replay returns the
     stored response. Both roll the transaction back first — a refused or replayed delivery
     must leave no trace, and the caller's ``note_write`` revision bump is already in it.
+    Replay detection runs before the control check, so a committed push always replays.
     """
     refused = None
     try:
@@ -122,15 +136,29 @@ async def admit_or_replay(db: AsyncSession, device_id: int, delivery: IntentDeli
         refused = push_conflict_error(conflict.code, conflict.message, conflict.detail)
     if refused is not None:
         raise refused
-    if admitted is None:
-        return None
-    stored, status_code = admitted
+    stored, status_code = admitted if admitted is not None else (None, 200)
     if stored is None:
+        await _require_link_control(db, device_id, delivery)
         return None
     await db.rollback()
     if isinstance(stored, dict):
         stored = {key: value for key, value in stored.items() if not key.startswith("_")}
     return JSONResponse(status_code=status_code, content=stored)
+
+
+async def _require_link_control(db: AsyncSession, device_id: int, delivery: IntentDelivery) -> None:
+    """Refuse a new delivery formed under another control state; the document lock is held."""
+    from nso_adapter.store.models import Device
+
+    current = await db.scalar(select(Device.control_link_seq).where(Device.id == device_id))
+    if current == delivery.control_link_seq:
+        return
+    await db.rollback()
+    raise push_conflict_error(
+        "link_not_ready",
+        "The intent was formed under another device control state; re-form it from the current link",
+        {"control_link_seq": current},
+    )
 
 
 async def begin_delivery(db: AsyncSession, device_id: int, delivery: IntentDelivery) -> JSONResponse | None:

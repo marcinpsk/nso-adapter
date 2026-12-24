@@ -459,6 +459,7 @@ async def test_rekey_deletes_observations_from_old_source_epoch(adapter_client_w
     async with session() as db:
         device = await db.get(Device, device_id)
         await rekey_device(db, device, nso_device_name="replacement-device")
+        await db.commit()
     assert await stored_observations(device_id) == []
     for seam in ["sync", "ip"]:
         body = await read_family(adapter_client_with_nso, device_id, seam)

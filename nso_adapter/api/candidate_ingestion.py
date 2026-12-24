@@ -17,7 +17,7 @@ from nso_adapter.api.timestamps import UtcInstant
 from nso_adapter.core.intent_protocol import INTENT_PUT_ENDPOINTS, OUT_OF_PROTOCOL_APPLY_POSTS
 from nso_adapter.core.receipt import IntentDelivery, PushIdentity, digest_body, latest_receipt
 from nso_adapter.core.request_flags import BACKFILL_ONLY, DELETE_ORIGIN, MAX_PUSH_SEQ, STORE_ONLY
-from nso_adapter.store.models import DeploymentGeneration, GenerationMode, Job
+from nso_adapter.store.models import DeploymentGeneration, Device, GenerationMode, Job
 
 
 def candidate_ingester(ingest: Callable):
@@ -122,6 +122,10 @@ class CandidateIngestion:
 
     async def _ingest(self, db: AsyncSession, *, store_only: bool) -> tuple[dict[str, int], dict[str, dict]]:
         selected = {}
+        # Preflight ingests in a private snapshot that never commits, so the snapshot's own value passes.
+        control_seq = await db.scalar(select(Device.control_link_seq).where(Device.id == self.device_id))
+        if control_seq is None:
+            raise api_error(404, "not_found", "Device not found")
         deletion = DELETE_ORIGIN.set(False)
         backfill = BACKFILL_ONLY.set(False)
         try:
@@ -134,7 +138,9 @@ class CandidateIngestion:
                     if seq > MAX_PUSH_SEQ:
                         raise api_error(422, "validation_error", "Candidate push sequence is exhausted")
                     kwargs["delivery"] = IntentDelivery(
-                        stream, PushIdentity(seq, self.wire_digests[stream], store_only, False, False)
+                        stream,
+                        PushIdentity(seq, self.wire_digests[stream], store_only, False, False),
+                        control_seq,
                     )
                 token = STORE_ONLY.set(store_only and handler.receipt)
                 try:

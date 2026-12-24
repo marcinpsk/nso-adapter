@@ -15,6 +15,7 @@ from nso_adapter.nso.refusal_protocol import refusal, row_ref
 from nso_adapter.store.db import get_engine, session
 from nso_adapter.store.models import DbInterface, Device, GenerationStatus
 from tests._secret_discipline import assert_text_contains, assert_text_free_of
+from tests.conftest import other_backend_row_locks
 from tests.core.test_action_apply_promotion import (
     _B,
     _apply,
@@ -57,13 +58,7 @@ class LoopTransport(PlanTransport):
         if request.method == "PUT":
             assert_text_contains(str(request.url), ["dry-run="])
             async with session() as db:
-                self.locks.extend(
-                    await db.execute(
-                        text(
-                            "SELECT relation FROM pg_locks WHERE pid != pg_backend_pid() AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND mode IN ('RowShareLock', 'RowExclusiveLock') AND granted"
-                        )
-                    )
-                )
+                self.locks.extend(await other_backend_row_locks(db))
             self.dry_requests.append(request)
             if self.before_dry_run is not None:
                 await self.before_dry_run()
@@ -159,7 +154,7 @@ async def test_preflight_flex_algo_refusal_admits_isis(adapter_client, monkeypat
         response = await adapter_client.put(
             f"/api/v1/devices/{device.id}/{endpoint}-intent?store_only=true",
             json=payload,
-            headers=AUTH | {"X-Push-Seq": "41"},
+            headers=AUTH | {"X-Push-Seq": "41", "X-Link-Control-Seq": "0"},
         )
         assert response.status_code == 200, response.text
     record = refusal(
@@ -531,7 +526,7 @@ async def test_guard_block_drops_only_stream_owning_orphan(adapter_client, monke
         json={
             "attributes": [{"interface": "GigabitEthernet0/3", "attribute": "description", "intent_value": "updated B"}]
         },
-        headers=AUTH | {"X-Push-Seq": "42"},
+        headers=AUTH | {"X-Push-Seq": "42", "X-Link-Control-Seq": "0"},
     )
     assert response.status_code == 200, response.text
     transport.fake.service = []
@@ -616,6 +611,17 @@ async def test_preflight_sends_only_dry_runs(adapter_client, monkeypatch):
     assert_only_dry_runs(transport, 3)
     assert not transport.locks
     assert len(transport.fake.reads) == 1
+
+
+async def test_the_row_lock_probe_ignores_catalog_locks(store_engine):
+    # Autovacuum holds catalog row locks in the clone; COMMENT holds one on pg_description until rollback.
+    async with session() as holder:
+        await holder.execute(text("COMMENT ON TABLE devices IS 'probe'"))
+        async with session() as probe:
+            assert await other_backend_row_locks(probe) == []
+        await holder.execute(text("LOCK TABLE devices IN ROW EXCLUSIVE MODE"))
+        async with session() as probe:
+            assert await other_backend_row_locks(probe) == [("devices", "RowExclusiveLock")]
 
 
 async def test_preflight_pass_bound(adapter_client, monkeypatch):
@@ -737,7 +743,7 @@ async def test_abandoned_refused_immediate_promotion_blocks_unrelated_apply_as_b
     response = await adapter_client.put(
         f"/api/v1/devices/{device.id}/ip-intent?delete_origin=true",
         json={"addresses": [addresses[0]]},
-        headers=AUTH | {"X-Push-Seq": "42"},
+        headers=AUTH | {"X-Push-Seq": "42", "X-Link-Control-Seq": "0"},
     )
     assert response.status_code == 200, response.text
     await run_next(device.id)

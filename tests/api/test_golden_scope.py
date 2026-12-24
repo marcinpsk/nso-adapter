@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (C) 2025 Marcin Zieba <marcinpsk@gmail.com>
-"""Golden-body tests — the scope router (GET + PUT /devices/{id}/scope).
+"""Golden-body tests — the scope router (GET /devices/{id}/scope).
 
 EMIT-NULL fixed-key shape: device_id / attributes / auto_apply / sync_before_apply /
 updated_at always present. ``updated_at`` is ``max(attr.updated_at)`` — or, when the
@@ -78,28 +78,6 @@ async def test_get_scope_empty_frozen_clock_golden(adapter_client, monkeypatch):
         "sync_before_apply": True,
         "updated_at": FROZEN_Z,
     }
-
-
-@pytest.mark.anyio
-async def test_put_scope_result_golden(adapter_client):
-    """PUT returns the same _scope_out shape. With attrs present, updated_at is
-    ``max(attr.updated_at)`` (a server-side timestamp, not the read-time mint), so we
-    pin the key set + values and only assert the "<iso>Z" format of updated_at."""
-    device_id = await seed_device(nso_device_name="scope-put", netbox_device_id=303, attributes=[])
-
-    resp = await adapter_client.put(
-        f"/api/v1/devices/{device_id}/scope",
-        json={"attributes": ["description"], "auto_apply": True, "sync_before_apply": False},
-        headers=AUTH,
-    )
-    assert resp.status_code == 200
-    body = resp.json()
-    assert body["device_id"] == device_id
-    assert body["attributes"] == ["description"]
-    assert body["auto_apply"] is True
-    assert body["sync_before_apply"] is False
-    assert set(body) == {"device_id", "attributes", "auto_apply", "sync_before_apply", "updated_at"}
-    assert body["updated_at"].endswith("Z")
 
 
 def test_frozen_now_is_fixed():

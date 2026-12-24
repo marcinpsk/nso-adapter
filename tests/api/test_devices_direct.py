@@ -12,14 +12,10 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nso_adapter.api.devices import (
-    DeviceCreate,
-    DevicePatch,
     get_device,
     get_device_by_nso,
     list_devices,
     offboard_device,
-    onboard_device,
-    rekey_device,
 )
 from nso_adapter.api.errors import ApiError
 from nso_adapter.store.models import (
@@ -164,84 +160,6 @@ async def test_get_device_found(adapter_client):
         assert result["id"] == d.id
         assert result["scope"]["attributes"] == []
         assert result["last_job_id"] is None
-
-
-# ── onboard_device ────────────────────────────────────────────────────────────
-
-
-async def test_onboard_device_success(adapter_client_with_nso):
-    """onboard_device() creates device and returns device_out dict."""
-    async with session() as db:
-        body = DeviceCreate(nso_instance="nso-dev", nso_device_name="onboard-01", netbox_device_id=900)
-        result = await onboard_device(body=body, db=db)
-        assert result["nso_device_name"] == "onboard-01"
-        assert result["nso_instance"] == "nso-dev"
-
-
-async def test_onboard_device_lookup_error_on_duplicate(adapter_client_with_nso):
-    """onboard_device() raises 409 when device is already onboarded."""
-    async with session() as db:
-        # First onboard
-        body = DeviceCreate(nso_instance="nso-dev", nso_device_name="onboard-dup-01", netbox_device_id=901)
-        await onboard_device(body=body, db=db)
-        # Duplicate — same netbox_device_id
-        body2 = DeviceCreate(nso_instance="nso-dev", nso_device_name="onboard-dup-02", netbox_device_id=901)
-        with pytest.raises(ApiError) as exc_info:
-            await onboard_device(body=body2, db=db)
-        assert exc_info.value.status_code == 409
-
-
-async def test_onboard_device_value_error_on_unknown_instance(adapter_client_with_nso):
-    """onboard_device() raises 422 when NSO instance is not in config."""
-    async with session() as db:
-        body = DeviceCreate(nso_instance="unknown-nso", nso_device_name="some-dev", netbox_device_id=902)
-        with pytest.raises(ApiError) as exc_info:
-            await onboard_device(body=body, db=db)
-        assert exc_info.value.status_code == 422
-
-
-# ── rekey_device ──────────────────────────────────────────────────────────────
-
-
-async def test_rekey_device_not_found(adapter_client):
-    """rekey_device() raises 404 for unknown device_id."""
-    async with session() as db:
-        with pytest.raises(ApiError) as exc_info:
-            await rekey_device(device_id=99996, body=DevicePatch(nso_device_name="new"), db=db)
-        assert exc_info.value.status_code == 404
-
-
-async def test_rekey_device_noop_returns_current(adapter_client):
-    """rekey_device() with no-op patch returns current device without modifying."""
-    async with session() as db:
-        d = await _seed_device(db, "rekey-noop-01", 930)
-        result = await rekey_device(device_id=d.id, body=DevicePatch(), db=db)
-        assert result["nso_device_name"] == "rekey-noop-01"
-
-
-async def test_rekey_device_with_new_name(adapter_client_with_nso):
-    """rekey_device() updates nso_device_name and clears interface state."""
-    async with session() as db:
-        d = await _seed_device(db, "rekey-old-name", 940)
-        result = await rekey_device(
-            device_id=d.id,
-            body=DevicePatch(nso_device_name="rekey-new-name"),
-            db=db,
-        )
-        assert result["nso_device_name"] == "rekey-new-name"
-
-
-async def test_rekey_device_unknown_instance_raises_422(adapter_client_with_nso):
-    """rekey_device() raises 422 when new NSO instance is unknown."""
-    async with session() as db:
-        d = await _seed_device(db, "rekey-err-01", 950)
-        with pytest.raises(ApiError) as exc_info:
-            await rekey_device(
-                device_id=d.id,
-                body=DevicePatch(nso_instance="unknown-nso"),
-                db=db,
-            )
-        assert exc_info.value.status_code == 422
 
 
 # ── offboard_device ───────────────────────────────────────────────────────────

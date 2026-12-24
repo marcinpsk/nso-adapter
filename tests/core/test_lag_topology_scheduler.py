@@ -107,7 +107,6 @@ def test_start_scheduler_registers_lag_refresh_job(monkeypatch: pytest.MonkeyPat
     assert fake_scheduler.started is True
     assert {job["id"] for job in fake_scheduler.jobs} == {
         "sync_all_devices",
-        "scope_reconcile",
         "intent_reconcile",
         "orphan_reap",
         "static_route_reclaim",
@@ -189,7 +188,6 @@ def test_start_scheduler_skips_lag_refresh_when_disabled(monkeypatch: pytest.Mon
     # NOT disable self-healing of stranded jobs — it stays registered (only interval=0 drops it).
     assert {job["id"] for job in fake_scheduler.jobs} == {
         "sync_all_devices",
-        "scope_reconcile",
         "intent_reconcile",
         "orphan_reap",
         "static_route_reclaim",
@@ -262,7 +260,6 @@ def test_start_scheduler_registers_every_job_with_correct_interval(monkeypatch: 
     # Interval jobs only: the A4 startup_sync_kick is a one-shot "date" job with no `minutes`.
     assert {job["id"]: job["minutes"] for job in fake_scheduler.jobs if job["trigger"] == "interval"} == {
         "sync_all_devices": 1,
-        "scope_reconcile": 2,
         "intent_reconcile": 2,
         "orphan_reap": 23,
         "static_route_reclaim": 25,
@@ -306,8 +303,8 @@ def test_start_scheduler_interval_only_gate_skips_lag_when_zero(monkeypatch: pyt
     ids = {job["id"] for job in fake_scheduler.jobs}
     assert "lag_topology_refresh" not in ids
     assert "lag_config_refresh" not in ids
-    # the 3 unconditional jobs are always present
-    assert {"sync_all_devices", "scope_reconcile", "intent_reconcile"} <= ids
+    # the 2 unconditional jobs are always present
+    assert {"sync_all_devices", "intent_reconcile"} <= ids
 
 
 def test_stop_scheduler_is_noop_when_not_started():

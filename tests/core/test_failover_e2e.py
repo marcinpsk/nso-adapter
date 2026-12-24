@@ -13,13 +13,13 @@ import json
 
 import httpx
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from nso_adapter.core import scheduler as sched
 from nso_adapter.nso.client import NsoClient
-from nso_adapter.store.models import ActiveAddress, Device, DeviceFailover, FailoverConfig
+from nso_adapter.store.models import ActiveAddress, Device, DeviceFailover, FailoverConfig, Job
 from tests._secret_discipline import assert_keys_absent
-from tests.conftest import AUTH, session
+from tests.conftest import session
 
 
 class _NsoSim:
@@ -193,24 +193,22 @@ async def test_upsert_repairs_invalid_stored_address(adapter_client, invalid_fie
 
 
 async def test_plugin_scope_preserves_bootstrapped_oob(adapter_client_with_nso, monkeypatch):
+    from tests.api.test_netbox_links import link_body, put_link
+
     sim = _NsoSim(address="192.0.2.5")
     sim.reachable_addrs = {"192.0.2.5"}
     client = _client_for(sim)
     monkeypatch.setattr("nso_adapter.core.importer.get_nso_client", lambda *_: client)
 
-    response = await adapter_client_with_nso.post(
-        "/api/v1/devices",
-        json={"nso_instance": "nso-dev", "nso_device_name": "ra1", "netbox_device_id": 42},
-        headers=AUTH,
+    linked = await put_link(
+        adapter_client_with_nso, 42, 5, link_body(1, "ra1", primary_ip="10.0.0.1", oob_ip="192.0.2.5")
     )
-    assert response.status_code == 201
-    device_id = response.json()["id"]
-    response = await adapter_client_with_nso.put(
-        f"/api/v1/devices/{device_id}/scope",
-        json={"attributes": ["description"], "primary_ip": "10.0.0.1", "oob_ip": "192.0.2.5"},
-        headers=AUTH,
-    )
-    assert response.status_code == 200
+    assert linked.status_code == 200, linked.text
+    device_id = linked.json()["device_id"]
+    # No worker runs here; a queued sync defers the disruptive failback probe.
+    async with session() as db:
+        await db.execute(delete(Job).where(Job.id == linked.json()["sync_job_id"]))
+        await db.commit()
     assert (await _load(device_id)).active_address == "primary"
 
     await sched._scheduled_failover_probe()

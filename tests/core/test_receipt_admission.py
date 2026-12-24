@@ -198,6 +198,7 @@ async def test_shared_delivery_seam_records_the_required_delivery_sequence(adapt
             delete_origin=False,
             backfill_only=False,
         ),
+        control_link_seq=0,
     )
 
     async with session() as db:
@@ -227,17 +228,17 @@ async def test_every_in_protocol_endpoint_admits_replays_and_refuses(adapter_cli
     url = _url(path, device_id)
     body = MINIMAL_BODIES[path]
 
-    first = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "7"})
+    first = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "7", "X-Link-Control-Seq": "0"})
     assert first.status_code == 200, first.text
     receipt = await _receipt(device_id, stream)
     assert receipt is not None, f"{path} accepted a keyed push without writing a receipt"
     assert receipt.push_seq == 7
 
-    replay = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "7"})
+    replay = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "7", "X-Link-Control-Seq": "0"})
     assert replay.status_code == 200
     assert replay.json() == first.json(), f"{path} did not replay the stored response"
 
-    stale = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "6"})
+    stale = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "6", "X-Link-Control-Seq": "0"})
     assert stale.status_code == 409
     assert stale.json()["error"]["code"] == "stale"
 
@@ -274,9 +275,13 @@ async def test_the_same_sequence_and_body_in_another_mode_is_refused(adapter_cli
     body = {"vlans": [{"vlan_id": 10, "name": "ten"}]}
     url = f"/api/v1/devices/{device_id}/vlan-intent"
 
-    assert (await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "5"})).status_code == 200
+    assert (
+        await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "5", "X-Link-Control-Seq": "0"})
+    ).status_code == 200
 
-    resp = await adapter_client.put(url + query, json=body, headers={**AUTH, "X-Push-Seq": "5"})
+    resp = await adapter_client.put(
+        url + query, json=body, headers={**AUTH, "X-Push-Seq": "5", "X-Link-Control-Seq": "0"}
+    )
     assert resp.status_code == 409
     assert resp.json()["error"]["code"] == "sequence_reuse"
 
@@ -286,9 +291,9 @@ async def test_a_replay_in_the_same_mode_still_returns_the_stored_response(adapt
     body = {"vlans": [{"vlan_id": 10, "name": "ten"}]}
     url = f"/api/v1/devices/{device_id}/vlan-intent?store_only=true"
 
-    first = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "5"})
+    first = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "5", "X-Link-Control-Seq": "0"})
     assert first.status_code == 200
-    replay = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "5"})
+    replay = await adapter_client.put(url, json=body, headers={**AUTH, "X-Push-Seq": "5", "X-Link-Control-Seq": "0"})
     assert replay.status_code == 200
     assert replay.json() == first.json()
 
@@ -304,7 +309,7 @@ async def test_a_receipt_without_a_recorded_response_reexecutes_the_delivery(ada
     device_id = await seed_device(nso_device_name="rcp-missing-response", netbox_device_id=None)
     body = {"vlans": [{"vlan_id": 10, "name": "ten"}]}
     url = f"/api/v1/devices/{device_id}/vlan-intent"
-    headers = {**AUTH, "X-Push-Seq": "5"}
+    headers = {**AUTH, "X-Push-Seq": "5", "X-Link-Control-Seq": "0"}
 
     first = await adapter_client.put(url, json=body, headers=headers)
     assert first.status_code == 200
@@ -327,13 +332,17 @@ async def test_a_receipt_without_a_recorded_response_reexecutes_the_delivery(ada
 async def test_the_receipt_records_the_mode_the_delivery_carried(adapter_client):
     device_id = await seed_device(nso_device_name="rcp-mode-columns", netbox_device_id=None)
     url = f"/api/v1/devices/{device_id}/vlan-intent"
-    assert (await adapter_client.put(url, json={"vlans": []}, headers={**AUTH, "X-Push-Seq": "1"})).status_code == 200
+    assert (
+        await adapter_client.put(
+            url, json={"vlans": []}, headers={**AUTH, "X-Push-Seq": "1", "X-Link-Control-Seq": "0"}
+        )
+    ).status_code == 200
 
     receipt = await _receipt(device_id, "vlan")
     assert (receipt.store_only, receipt.delete_origin) == (False, False)
 
     resp = await adapter_client.put(
-        url + "?delete_origin=true", json={"vlans": []}, headers={**AUTH, "X-Push-Seq": "2"}
+        url + "?delete_origin=true", json={"vlans": []}, headers={**AUTH, "X-Push-Seq": "2", "X-Link-Control-Seq": "0"}
     )
     assert resp.status_code == 200
     receipt = await _receipt(device_id, "vlan")
@@ -348,11 +357,15 @@ async def test_two_endpoints_of_one_promotion_family_keep_separate_receipts(adap
     device_id = await seed_device(nso_device_name="rcp-two-streams", netbox_device_id=None)
 
     resp = await adapter_client.put(
-        f"/api/v1/devices/{device_id}/intent", json={"attributes": []}, headers={**AUTH, "X-Push-Seq": "40"}
+        f"/api/v1/devices/{device_id}/intent",
+        json={"attributes": []},
+        headers={**AUTH, "X-Push-Seq": "40", "X-Link-Control-Seq": "0"},
     )
     assert resp.status_code == 200
     resp = await adapter_client.put(
-        f"/api/v1/devices/{device_id}/ip-intent", json={"addresses": []}, headers={**AUTH, "X-Push-Seq": "3"}
+        f"/api/v1/devices/{device_id}/ip-intent",
+        json={"addresses": []},
+        headers={**AUTH, "X-Push-Seq": "3", "X-Link-Control-Seq": "0"},
     )
     assert resp.status_code == 200, "the ip stream was judged against the interface stream's sequence"
 
@@ -372,7 +385,9 @@ async def test_the_batched_receipt_read_resolves_every_stream_in_one_query(adapt
         ("vlan-intent", {"vlans": []}, 13),
     ):
         resp = await adapter_client.put(
-            f"/api/v1/devices/{device_id}/{path}", json=body, headers={**AUTH, "X-Push-Seq": str(seq)}
+            f"/api/v1/devices/{device_id}/{path}",
+            json=body,
+            headers={**AUTH, "X-Push-Seq": str(seq), "X-Link-Control-Seq": "0"},
         )
         assert resp.status_code == 200, resp.text
 
@@ -482,6 +497,7 @@ async def test_admission_refuses_a_stream_outside_the_vocabulary(adapter_client)
     delivery = IntentDelivery(
         stream="lacp",
         identity=PushIdentity(seq=1, digest="0" * 64, store_only=False, delete_origin=False, backfill_only=False),
+        control_link_seq=0,
     )
     async with session() as db:
         with pytest.raises(RuntimeError, match="not an in-protocol intent stream"):
@@ -495,7 +511,7 @@ async def test_a_keyed_empty_json_body_is_a_validation_error(adapter_client):
     response = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent",
         content=b"",
-        headers={**AUTH, "Content-Type": "application/json", "X-Push-Seq": "9"},
+        headers={**AUTH, "Content-Type": "application/json", "X-Push-Seq": "9", "X-Link-Control-Seq": "0"},
     )
 
     assert response.status_code == 422
@@ -509,7 +525,7 @@ async def test_a_keyed_invalid_utf8_body_is_a_validation_error(adapter_client):
     response = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent",
         content=b"\xff\xfe{",
-        headers={**AUTH, "Content-Type": "application/json", "X-Push-Seq": "10"},
+        headers={**AUTH, "Content-Type": "application/json", "X-Push-Seq": "10", "X-Link-Control-Seq": "0"},
     )
 
     assert response.status_code == 422
@@ -534,7 +550,7 @@ async def test_a_keyed_syntactically_invalid_json_body_is_a_validation_error(ada
     response = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent",
         content=b"not json",
-        headers={**AUTH, "Content-Type": "application/json", "X-Push-Seq": "11"},
+        headers={**AUTH, "Content-Type": "application/json", "X-Push-Seq": "11", "X-Link-Control-Seq": "0"},
     )
 
     assert response.status_code == 422
@@ -557,7 +573,7 @@ async def test_a_keyed_undecodable_body_is_a_validation_error(adapter_client):
     response = await adapter_client.put(
         f"/api/v1/devices/{device_id}/vlan-intent",
         content=b"\x80\x81",
-        headers={**AUTH, "Content-Type": "text/plain", "X-Push-Seq": "9"},
+        headers={**AUTH, "Content-Type": "text/plain", "X-Push-Seq": "9", "X-Link-Control-Seq": "0"},
     )
 
     assert response.status_code == 422
@@ -624,7 +640,7 @@ async def test_the_reuse_envelope_reports_the_digest_the_receipts_endpoint_alrea
     """
     device_id = await seed_device(nso_device_name="rcp-digest-envelope", netbox_device_id=None)
     url = f"/api/v1/devices/{device_id}/vlan-intent"
-    headers = {**AUTH, "X-Push-Seq": "5"}
+    headers = {**AUTH, "X-Push-Seq": "5", "X-Link-Control-Seq": "0"}
 
     first = await adapter_client.put(url, json={"vlans": [{"vlan_id": 10, "name": "ten"}]}, headers=headers)
     assert first.status_code == 200
@@ -636,7 +652,7 @@ async def test_the_reuse_envelope_reports_the_digest_the_receipts_endpoint_alrea
     admitted_digest = error["detail"]["admitted_digest"]
 
     unauthenticated = await adapter_client.put(
-        url, json={"vlans": [{"vlan_id": 11, "name": "eleven"}]}, headers={"X-Push-Seq": "5"}
+        url, json={"vlans": [{"vlan_id": 11, "name": "eleven"}]}, headers={"X-Push-Seq": "5", "X-Link-Control-Seq": "0"}
     )
     assert unauthenticated.status_code == 401, "the envelope is never served without the token"
 

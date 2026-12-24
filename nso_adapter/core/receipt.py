@@ -113,6 +113,9 @@ class IntentDelivery:
 
     stream: str
     identity: PushIdentity
+    #: The device ``control_link_seq`` this intent was formed under (#1930). Not part of the
+    #: push identity: a replay returns the stored response whatever control it names.
+    control_link_seq: int
 
     @property
     def push_seq(self) -> int:

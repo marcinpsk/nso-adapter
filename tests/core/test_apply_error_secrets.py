@@ -7,6 +7,7 @@ import logging
 import traceback
 from datetime import UTC, datetime
 from ipaddress import ip_address
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -14,6 +15,7 @@ import structlog
 from sqlalchemy import select
 from structlog.testing import capture_logs
 
+from nso_adapter.core.claim import ClaimRegistration
 from nso_adapter.core.community_dialect import community_dialect_for
 from nso_adapter.nso.apply import NsoApplyError, SectionExecution, apply_device_intent, encode_snmp
 from nso_adapter.nso.client import DEVICE_INTENT_ROOT
@@ -771,6 +773,8 @@ async def test_a_failed_host_key_fetch_keeps_the_action_info_out_of_the_provisio
                 address=ip_address("10.0.0.9"),
                 ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
 
     assert_text_free_of(result, _SECRETS)  # first: the assertions below render the step detail
@@ -950,6 +954,8 @@ async def test_a_REDIRECTED_host_key_fetch_records_the_STATUS_and_not_the_locati
                 address=ip_address("10.0.0.11"),
                 ned_id="cisco-ios-cli-6.114:cisco-ios-cli-6.114",
                 authgroup="network",
+                provision_attempt_id=uuid4(),
+                reg=ClaimRegistration(),
             )
 
     assert_text_free_of(result, _STEP_SECRETS)  # first: the assertions below render the step detail

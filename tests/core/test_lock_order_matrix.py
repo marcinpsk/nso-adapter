@@ -49,11 +49,11 @@ async def _seed_queued_apply(device_id: int) -> int:
 
 
 async def _offboard(device_id: int) -> None:
-    from nso_adapter.core.onboarding import offboard_device
+    from nso_adapter.core.onboarding import teardown_device
     from nso_adapter.store.models import Device
 
     async with session() as db:
-        await offboard_device(db, await db.get(Device, device_id))
+        await teardown_device(db, await db.get(Device, device_id))
 
 
 async def _legacy_offboard(device_id: int, engine) -> None:
@@ -236,58 +236,18 @@ async def test_a_worker_cannot_start_the_winner_before_the_endpoint_commits(adap
         assert [(r.interface_name, r.min_tx) for r in rows] == [("Ethernet1", 900)]
 
 
-# ── M6.9l(a): the Path-A preservation pin ────────────────────────────────────
+# ── M6.9s: teardown against a held claim ─────────────────────────────────────
 
 
-async def test_the_mapping_post_creates_the_device_and_nothing_else(adapter_client_with_nso):
-    """M6.9l(a) — Path A today: no job, no inline refresh, no claim. A preservation pin.
-
-    R1c adds a claim around the post-map refresh; this fixes what must NOT change on the
-    branch that has no refresh at all.
-    """
-    from nso_adapter.store.models import Device, DeviceClaim, Job
-
-    resp = await adapter_client_with_nso.post(
-        "/api/v1/devices",
-        json={"nso_instance": "nso-dev", "nso_device_name": "path-a-node", "netbox_device_id": 9704},
-        headers=AUTH,
-    )
-    assert resp.status_code == 201
-    device_id = resp.json()["id"]
-
-    async with session() as db:
-        device = await db.get(Device, device_id)
-        assert device.netbox_device_id == 9704
-        assert device.last_sync_at is None, "an inline refresh ran on a path that has none today"
-        assert (await db.execute(sa.select(sa.func.count()).select_from(Job))).scalar() == 0
-        assert await db.get(DeviceClaim, device_id) is None
-
-
-@pytest.mark.parametrize("when", ["before", "during"])
-async def test_teardown_and_a_mapping_post_do_not_interleave(adapter_client_with_nso, when, monkeypatch):
+async def test_teardown_waits_for_a_rival_claim_and_never_interleaves(adapter_client_with_nso, monkeypatch):
     """M6.9s — last-writer-wins, with the fence doing serialization rather than arbitration."""
     from nso_adapter.config import get_config
-    from nso_adapter.core.claim import acquire_claim, release_claim
+    from nso_adapter.core.claim import ClaimUnavailableError, acquire_claim, release_claim
     from nso_adapter.store.models import Device
 
     device_id = await seed_device(nso_device_name="path-a-race", netbox_device_id=9705)
 
-    if when == "before":
-        # (i) teardown completes first: the mapping is a genuinely fresh onboarding, and
-        # that is not an error — the operator issued both operations.
-        await _offboard(device_id)
-        resp = await adapter_client_with_nso.post(
-            "/api/v1/devices",
-            json={"nso_instance": "nso-dev", "nso_device_name": "path-a-race", "netbox_device_id": 9705},
-            headers=AUTH,
-        )
-        assert resp.status_code == 201
-        assert resp.json()["id"] != device_id
-        return
-
-    # (ii) a rival holds the device: teardown waits its turn and never interleaves.
-    from nso_adapter.core.claim import ClaimUnavailableError
-
+    # A rival holds the device: teardown waits its turn and never interleaves.
     monkeypatch.setattr(get_config(), "intent_claim_wait_seconds", 0.3)
     holder = await acquire_claim(device_id, "job")
     try:
