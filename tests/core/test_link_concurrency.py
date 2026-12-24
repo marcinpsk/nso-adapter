@@ -45,6 +45,25 @@ async def _claim_rows() -> list[int]:
         return list((await db.scalars(sa.select(DeviceClaim.device_id))).all())
 
 
+def _effect_budget(monkeypatch, budget_s: float) -> list[float]:
+    """End the budget *budget_s* after the effect starts; the steps before it keep the full budget.
+
+    A slow runner then cannot spend the budget before the effect. The list gets the effect start time.
+    """
+    import nso_adapter.core.link as link
+
+    real = link._effect_within
+    started: list[float] = []
+
+    async def effect_within(db, effect, claims, _deadline):
+        if not started:
+            started.append(time.monotonic())
+        return await real(db, effect, claims, started[0] + budget_s)
+
+    monkeypatch.setattr(link, "_effect_within", effect_within)
+    return started
+
+
 # ── item 1: deadlock and statement timeout restart the pass ─────────────────
 
 
@@ -407,7 +426,7 @@ async def test_a_claim_release_outlasts_a_cancelled_effect_that_ends_within_its_
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "release-bound"))).json()["device_id"]
-    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    effect_started = _effect_budget(monkeypatch, 1.0)
     finished: list[float] = []
 
     async def timed_bind():
@@ -418,9 +437,9 @@ async def test_a_claim_release_outlasts_a_cancelled_effect_that_ends_within_its_
     maker = async_sessionmaker(rival_engine, expire_on_commit=False)
     async with maker() as fence_holder, maker() as claim_holder:
         await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
-        started = time.monotonic()
         bind = asyncio.create_task(timed_bind())
         await _wait_for_lock_wait(rival_engine)
+        started = effect_started[0]
         claim_lock = asyncio.create_task(
             claim_holder.execute(
                 sa.text("SELECT 1 FROM device_claim WHERE device_id = :id FOR UPDATE"), {"id": device_id}
@@ -560,7 +579,7 @@ async def test_a_cancelled_effect_is_ended_even_when_its_cancel_request_is_lost(
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "lost-cancel"))).json()["device_id"]
-    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    effect_started = _effect_budget(monkeypatch, 1.0)
     monkeypatch.setattr(link, "_LINK_LOCK_TIMEOUT_MS", 20_000)
 
     async def lost_cancel_request(**_kwargs):
@@ -570,10 +589,10 @@ async def test_a_cancelled_effect_is_ended_even_when_its_cancel_request_is_lost(
     maker = async_sessionmaker(rival_engine, expire_on_commit=False)
     async with rival_engine.connect() as probe, maker() as fence_holder:
         await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
-        started = time.monotonic()
         with capture_logs() as logs:
             bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "lost-cancel", attributes=("mtu",))))
             await _wait_for_lock_wait(rival_engine)
+            started = effect_started[0]
             effect_pid = await probe.scalar(
                 sa.text(
                     "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
@@ -614,7 +633,7 @@ async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_n
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "cancel-fails"))).json()["device_id"]
-    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    effect_started = _effect_budget(monkeypatch, 1.0)
     cancelling = asyncio.Event()
     real_cancel, real_session = link._cancel_backend, link.session
 
@@ -645,12 +664,11 @@ async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_n
     maker = async_sessionmaker(rival_engine, expire_on_commit=False)
     async with maker() as fence_holder:
         await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
-        started = time.monotonic()
         with capture_logs() as logs:
-            resp = await asyncio.wait_for(
-                put_link(client, 10, 6, link_body(1, "cancel-fails", attributes=("mtu",))), timeout=10
-            )
-        elapsed = time.monotonic() - started
+            request = asyncio.create_task(put_link(client, 10, 6, link_body(1, "cancel-fails", attributes=("mtu",))))
+            await _wait_for_lock_wait(rival_engine)  # the effect waits on the fence of N
+            resp = await asyncio.wait_for(request, timeout=10)
+        elapsed = time.monotonic() - effect_started[0]
         await fence_holder.rollback()
     assert resp.status_code == 409, resp.text
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
@@ -1030,7 +1048,7 @@ async def test_an_effect_that_resumes_after_the_budget_does_not_commit(adapter_c
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "late-resume"))).json()["device_id"]
-    monkeypatch.setattr(link, "LINK_REQUEST_BUDGET_S", 1.0)
+    _effect_budget(monkeypatch, 1.0)
     blocked: list[bool] = []
     real_cancel = link._cancel_backend
     cancels: list[int] = []
