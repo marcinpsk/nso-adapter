@@ -1010,7 +1010,7 @@ wheels = [
 
 [[package]]
 name = "nso-adapter"
-version = "1.21.1"
+version = "2.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "alembic" },
