@@ -504,6 +504,19 @@ async def test_a_stale_retirement_is_refused(adapter_client_with_nso):
     assert await device_row(device_id) is not None
 
 
+async def test_a_retirement_stale_on_the_row_fence_leaves_the_device_mapped(adapter_client_with_nso):
+    """M moved from N 10 to N 11 at a higher sequence; the delayed retirement of N 10 is stale and retires nothing."""
+    device_id = (await put_link(adapter_client_with_nso, 10, 10, link_body(1, "stale-row-n10"))).json()["device_id"]
+    await put_link(adapter_client_with_nso, 11, 12, link_body(1, "stale-row-n11"))
+    resp = await delete_link(adapter_client_with_nso, 10, 11, retire_body(31, 1, mkey(1)))
+    assert resp.status_code == 409
+    assert resp.json()["error"]["detail"] == {"reason": "link_stale", "admitted_link_seq": 12}
+    assert (await device_row(device_id)).netbox_device_id == 10
+    assert await link_key(10) == (1, None)
+    orphan = await delete_link(adapter_client_with_nso, 10, 13, retire_body(32, None, mkey(1)))
+    assert orphan.json() == {"outcome": "retired", "device_id": device_id, "link_seq": 13}
+
+
 async def test_a_set_valued_expected_key_matches_a_provision_key(adapter_client_with_nso):
     attempt = uuid.uuid4()
     device_id = await seed_device(nso_device_name="retire-provisioned", netbox_device_id=10)

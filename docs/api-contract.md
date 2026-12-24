@@ -993,8 +993,10 @@ Headers: `X-Link-Seq` (required). Request:
 - otherwise nothing is deleted and only `LinkHead[M]` advances (nothing for an orphan
   retirement): `200 {"outcome": "superseded", "device_id": null, "link_seq": 1313}`.
 
-`409 conflict` with `detail.reason` `link_stale` (the retirement is complete: a newer
-operation owns N), `device_busy` or `retry`. `422 validation_error` for a malformed body.
+`409 conflict` with `detail.reason` `link_stale`, `device_busy` or `retry`. `link_stale`
+means that a consulted fence holds a newer sequence: the retirement is stale and nothing is
+written. It does not mean that N was retired: when the newer fence is `LinkHead[M]`, N can
+keep its device and its key. `422 validation_error` for a malformed body.
 
 ### `GET /api/v1/netbox-devices/link-fence` → `200`
 ```json
