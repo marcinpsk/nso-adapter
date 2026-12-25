@@ -62,6 +62,21 @@ class TestGuessNetboxType:
     def test_serial(self):
         assert _guess_netbox_type("Serial0/0/0") == "other"
 
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("port-channel7", "lag"),
+            ("Overlay7", "virtual"),
+            ("pseudowire7", "virtual"),
+            ("nve1", "virtual"),
+            ("Bdi10", "virtual"),
+            ("BDI10", "virtual"),
+            ("vfc7", "other"),
+        ],
+    )
+    def test_cisco_logical_interfaces(self, name, expected):
+        assert _guess_netbox_type(name) == expected
+
     def test_unknown_falls_back_to_other(self):
         assert _guess_netbox_type("Ethernet1/1") == "other"
 
