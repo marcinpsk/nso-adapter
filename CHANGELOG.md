@@ -2,6 +2,151 @@
 
 <!-- version list -->
 
+## v2.0.0 (2026-12-24)
+
+### Bug Fixes
+
+- **api**: Read the device inventory and its link keys from one snapshot
+  ([`9332d32`](https://github.com/marcinpsk/nso-adapter/commit/9332d32e7d036e13a7d9ec239e88029ad0fba932))
+
+- **link**: End a cancelled effect explicitly, not by a statement bound
+  ([`37518ca`](https://github.com/marcinpsk/nso-adapter/commit/37518cabc81d25bb299e67876fe4576fad7f385a))
+
+- **link**: Hold the request budget from the replay read to the commit
+  ([`0bb452f`](https://github.com/marcinpsk/nso-adapter/commit/0bb452ff9ed839a6bfa5f5e7498c803064cd2a66))
+
+- **link**: Log the restart SQLSTATE, bound the release, refuse TRUNCATE
+  ([`faf4b8f`](https://github.com/marcinpsk/nso-adapter/commit/faf4b8fe722952993d0eb7a97d0d8e3f22165e6d))
+
+- **link**: Make the explicit backend cancel best effort
+  ([`253dc51`](https://github.com/marcinpsk/nso-adapter/commit/253dc51d9eeee0c05c1b265d430483a07b03ba42))
+
+- **link**: Never cancel a claim attempt, and bound the end of each pass
+  ([`cf002ef`](https://github.com/marcinpsk/nso-adapter/commit/cf002ef5f241388effac73df9078da6ffff848df))
+
+- **link**: Never cancel the backend of a connection back in the pool
+  ([`67a3340`](https://github.com/marcinpsk/nso-adapter/commit/67a33400bc0ef1959179395e5da531ea27be3e5a))
+
+- **link**: Never strand a link claim behind a cancelled effect
+  ([`ea2d6d0`](https://github.com/marcinpsk/nso-adapter/commit/ea2d6d093cb38e2e0b53b99acf9df5c11be15a09))
+
+- **link**: Refuse the commit of an effect that resumed after the budget
+  ([`42aa900`](https://github.com/marcinpsk/nso-adapter/commit/42aa900fa6e1d8f9004796ccc506f8daf8790abb))
+
+- **link**: Release a claim that committed under a cancelled acquisition
+  ([`fc37c3c`](https://github.com/marcinpsk/nso-adapter/commit/fc37c3cc5b1605a0133b9e9557986d1736f3f0a0))
+
+- **link**: Restart on transient refusals and bound one request
+  ([`d5e3b70`](https://github.com/marcinpsk/nso-adapter/commit/d5e3b7014ac6e18c0c4b3e1125b2877fe6e9841d))
+
+- **link**: Roll back a failed effect inside the request budget
+  ([`a50bb6d`](https://github.com/marcinpsk/nso-adapter/commit/a50bb6d86a23cf980e6446be155c28acd4018ae8))
+
+- **link**: Treat a refused cancel connection as a failed cancel
+  ([`8dbbcc3`](https://github.com/marcinpsk/nso-adapter/commit/8dbbcc3c30afcef64717acd19c40883a225e8915))
+
+- **opengrep**: Exempt only offboard_device inside teardown_device
+  ([`9f2839c`](https://github.com/marcinpsk/nso-adapter/commit/9f2839cc4e22742f35ccdf5593411447250ad1a4))
+
+- **opengrep**: Exempt teardown_device only in core/onboarding.py
+  ([`58e4478`](https://github.com/marcinpsk/nso-adapter/commit/58e4478ff59c1f6190ab3d22516187e60e2559f5))
+
+- **opengrep**: Name the claimed teardown in the link writer message
+  ([`cf1596c`](https://github.com/marcinpsk/nso-adapter/commit/cf1596cd654776e75e8c9ca4abf03ebc7be2aee7))
+
+- **opengrep**: Report a nested or class-method teardown_device offboard
+  ([`7b82fc1`](https://github.com/marcinpsk/nso-adapter/commit/7b82fc1701526d6fe31cb8805b457ca316a62cca))
+
+- **store**: Index the refresh pointer attempt so long histories retire
+  ([`b256ace`](https://github.com/marcinpsk/nso-adapter/commit/b256aceb929ec78feac843b1bdcfed96875861be))
+
+- **store**: Never delete a link fence and guard offboard callers
+  ([`2fbd344`](https://github.com/marcinpsk/nso-adapter/commit/2fbd344ff44d9a5579ec88a89335fd3a4ca13597))
+
+### Chores
+
+- **ci**: Bump https://github.com/astral-sh/ruff-pre-commit
+  ([`89ca6e3`](https://github.com/marcinpsk/nso-adapter/commit/89ca6e39fd42999348f3256cbb9904454f8d5514))
+
+- **deps**: Bump the python-minor-patch group with 3 updates
+  ([`4bc7d69`](https://github.com/marcinpsk/nso-adapter/commit/4bc7d69954a6ab08003f79dad0ff822ce5cdad60))
+
+- **deps**: Drop the asyncpg unused-dependency exemption now that link imports it
+  ([`51671c4`](https://github.com/marcinpsk/nso-adapter/commit/51671c4c8b08ab8ad9934ce077c14537cecf4124))
+
+- **opengrep**: Allow control writes only in the link transaction
+  ([`e3268f8`](https://github.com/marcinpsk/nso-adapter/commit/e3268f854b5cc05aa61ded0d03af21a421e147b7))
+
+### Documentation
+
+- Name the cancel connection in the link duration assumption
+  ([`24acef5`](https://github.com/marcinpsk/nso-adapter/commit/24acef5844ec16f0a8ce117a2a1fab99e2bbf61d))
+
+- Point the rekey guidance at the link PUT
+  ([`aee6c2b`](https://github.com/marcinpsk/nso-adapter/commit/aee6c2bcdf3736395cea9a75a8b4f273b24e8177))
+
+- Remove stale references to the old link path
+  ([`8b8a6e3`](https://github.com/marcinpsk/nso-adapter/commit/8b8a6e3789509aee6ee535cbcd1c8e986e4641be))
+
+- **link**: Say in the module docstring that a claim attempt is left to finish
+  ([`2e84238`](https://github.com/marcinpsk/nso-adapter/commit/2e842389e421c3ca266553003b02a88879b6fdd2))
+
+- **link**: State that a stale retirement does not retire N
+  ([`6474f65`](https://github.com/marcinpsk/nso-adapter/commit/6474f650ea22120622516ef6fa3350d02fe56a72))
+
+### Features
+
+- Replace the plugin link path with one fenced link transaction
+  ([`777cab3`](https://github.com/marcinpsk/nso-adapter/commit/777cab379f0dd725f743f544f9d3e80e25ab0800))
+
+- **store**: Add the link fences and the device control link sequence
+  ([`43b4438`](https://github.com/marcinpsk/nso-adapter/commit/43b4438fe7be011e140a9bd63361d8784258e0f2))
+
+### Testing
+
+- Hold the catalog lock without superuser rights
+  ([`95923ad`](https://github.com/marcinpsk/nso-adapter/commit/95923ad30630c1e0a1b9cb0ee51ba774b7a06d8a))
+
+- Ignore catalog row locks in the preflight lock probe
+  ([`4e37cc7`](https://github.com/marcinpsk/nso-adapter/commit/4e37cc7df5b4d722ba96388a3c425bcd0df5ff6c))
+
+- **docs**: Check every method in a combined endpoint mention
+  ([`b8eb603`](https://github.com/marcinpsk/nso-adapter/commit/b8eb603438ab28d50859e22af0f2da0095790053))
+
+- **docs**: Match HEAD and OPTIONS in an endpoint mention
+  ([`b08729a`](https://github.com/marcinpsk/nso-adapter/commit/b08729ae24def6c7dc568f18ad1c4769df773d85))
+
+- **docs**: Take the endpoint mention methods from http.HTTPMethod
+  ([`837b1db`](https://github.com/marcinpsk/nso-adapter/commit/837b1db6d2f0329023326417cbd65e1afc8a1da7))
+
+- **link**: End the lock-wait probe transaction between polls
+  ([`a4888d5`](https://github.com/marcinpsk/nso-adapter/commit/a4888d5c67e6717f280e7174bcd24d4a7837574f))
+
+- **link**: Give the concurrency timing checks load-safe margins
+  ([`c85396b`](https://github.com/marcinpsk/nso-adapter/commit/c85396b0622a2bce0fd3543c362e79a0700d9409))
+
+- **link**: Measure the shared budget from the observed replay-read wait
+  ([`902381c`](https://github.com/marcinpsk/nso-adapter/commit/902381cd8329fb18d5f1ebaf8487c7e53e656bbc))
+
+- **link**: Pin the bound of a cancel call that stalls mid-statement
+  ([`0f76307`](https://github.com/marcinpsk/nso-adapter/commit/0f76307595f6034fbc559df8127a98b65b8df289))
+
+- **link**: Stall the rollback after a lock timeout in the effect
+  ([`c363e78`](https://github.com/marcinpsk/nso-adapter/commit/c363e78c7952dfd4774e2198e8c377bad683f819))
+
+- **link**: Start the cancel-path budget when the effect starts
+  ([`a9a1a08`](https://github.com/marcinpsk/nso-adapter/commit/a9a1a087c209e0f1b01ee5ba287773bc42cf5ac0))
+
+- **link**: Wait for claim contention instead of a fixed sleep
+  ([`944f015`](https://github.com/marcinpsk/nso-adapter/commit/944f0158b40a475ec0487a7ec5b95cd68da3e464))
+
+### Breaking Changes
+
+- Remove the plugin onboard path of POST /api/v1/devices, PATCH /api/v1/devices/{id}, PUT
+  /api/v1/devices/{id}/scope, POST /api/v1/devices/{id}/sync-notify, and the scheduler scope
+  reconcile with its scope and address writes and its offboard of absent devices.
+
+
 ## v1.21.1 (2026-12-22)
 
 ### Bug Fixes
