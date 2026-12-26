@@ -9,12 +9,20 @@ settlement. The terminal writer owns outcomes, restoration, stamps, and lifecycl
 from collections.abc import Iterable, Sequence
 from typing import Literal, NamedTuple
 
+import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from nso_adapter.core.projection import section_operation, section_registry, stream_result_key
-from nso_adapter.nso.origins import AttributionFailure, LogicalRow, OriginIndex, content_digest, resolve_refusals
-from nso_adapter.nso.refusal_protocol import Refusal
+from nso_adapter.nso.origins import (
+    AttributedRefusal,
+    AttributionFailure,
+    LogicalRow,
+    OriginIndex,
+    content_digest,
+    resolve_refusals,
+)
+from nso_adapter.nso.refusal_protocol import Refusal, RefusalProtocolError
 from nso_adapter.nso.refusals import DefiniteRefusal, ErrorClassification, OrdinaryRejection, ProtocolFault, Unavailable
 from nso_adapter.store.execution_bookkeeping import restore_bookkeeping, snapshot_bookkeeping, stamp_refused_bookkeeping
 from nso_adapter.store.execution_evidence import (
@@ -47,6 +55,8 @@ from nso_adapter.store.models import (
     RowOutcome,
     StaticRouteTombstone,
 )
+
+logger = structlog.get_logger(__name__)
 
 
 class AttemptOwnershipLost(RuntimeError):
@@ -377,28 +387,42 @@ def _identity(logical: dict) -> tuple:
     return logical["stream"], logical["row"]["subject"], logical["row"]["key"], logical["settlement_cohort"]
 
 
-def _disposition_evidence(attempt: ApplyExecutionAttempt) -> tuple[str, dict, list]:
+def _attributed_refusals(
+    attempt: ApplyExecutionAttempt, checkpoint: dict, origins: OriginIndex
+) -> tuple[AttributedRefusal, ...] | None:
+    """Join a recorded refusal to its rows, or return ``None`` when it is unreadable or names no attempted row."""
+    try:
+        records = refusals_from_payload(checkpoint.get("refusals"))
+    except RefusalProtocolError as exc:
+        logger.error(
+            "execution.stored_refusal_unreadable", attempt_id=attempt.id, job_id=attempt.job_id, defect=str(exc)
+        )
+        return None
+    attributed = resolve_refusals(records, origins)
+    return None if isinstance(attributed, AttributionFailure) else attributed
+
+
+def _disposition_evidence(attempt: ApplyExecutionAttempt) -> tuple[str, dict[str, list[Refusal]], list[dict]]:
     """Resolve complete durable attribution without reading live intent rows."""
     phase = "commit" if "commit" in attempt.response_classification else "pre_commit_dry_run"
     checkpoint = attempt.response_classification.get(phase, {})
     if not attempt.commit_acknowledged and checkpoint.get("kind") == "refused":
-        records = refusals_from_payload(checkpoint["refusals"])
-        attributed = resolve_refusals(records, origins_from_records(attempt.safe_origins))
-        if isinstance(attributed, AttributionFailure):
+        origins = origins_from_records(attempt.safe_origins)
+        attributed = _attributed_refusals(attempt, checkpoint, origins)
+        if attributed is None:
             return "attribution_failed", {}, []
-        causes: dict = {}
+        causes: dict[str, list[Refusal]] = {}
         for site in attributed:
             for logical in site.logical_rows:
-                causes.setdefault(content_digest(logical.public_record()), []).extend(catalog_records((site.refusal,)))
-        document_records = attributed_catalog_records(attributed, origins_from_records(attempt.safe_origins), phase)
-        return "refused", causes, document_records
+                causes.setdefault(content_digest(logical.public_record()), []).append(site.refusal)
+        return "refused", causes, attributed_catalog_records(attributed, origins, phase)
     if attempt.commit_acknowledged:
         verification = attempt.response_classification.get("post_commit_verification", {})
         verification_records: list[dict] = []
         if verification.get("kind") == "refused":
             origins = origins_from_records(attempt.safe_origins)
-            attributed = resolve_refusals(refusals_from_payload(verification["refusals"]), origins)
-            if isinstance(attributed, AttributionFailure):
+            attributed = _attributed_refusals(attempt, verification, origins)
+            if attributed is None:
                 return "attribution_failed", {}, []
             verification_records = attributed_catalog_records(attributed, origins, "post_commit_verification")
         return "post_commit_unavailable", {}, verification_records
@@ -585,7 +609,7 @@ async def dispose_execution_attempt(
         disposition: Literal["in_sync", "refused", "not_applied", "unavailable"] = (
             "refused" if row_causes else "not_applied" if kind in {"refused", "rejected"} else "unavailable"
         )
-        outcome = await _stage_outcome(db, attempt, logical, disposition, refusals_from_payload(row_causes))
+        outcome = await _stage_outcome(db, attempt, logical, disposition, row_causes)
         outcomes.append(outcome)
     await _restore_attempt_bookkeeping(db, attempt)
     staged_causes = {_identity(outcome.logical_identity): outcome.refusals for outcome in outcomes if outcome.refusals}

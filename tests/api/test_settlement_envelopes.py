@@ -725,3 +725,13 @@ async def test_readers_build_evidence_off_the_event_loop(adapter_client, monkeyp
     assert response.status_code == 200, response.text
     assert builder_threads
     assert loop_thread not in builder_threads
+
+
+async def test_a_retired_message_id_is_reported_for_its_own_job(adapter_client, db_session):
+    """#1970: a stored refusal whose id left the catalog is an error of that job, not of its listing."""
+    from tests.store.test_stored_refusals import evidence_readers, settled_earlier
+
+    job, _generation = await settled_earlier(db_session, "retired_id")
+    jobs, head = await evidence_readers(adapter_client, job.device_id)
+    assert jobs.pop(job.id)["evidence_error"]["code"] == head["evidence_error"]["code"] == "execution_contract"
+    assert [item["evidence_error"] for item in jobs.values()] == [None]

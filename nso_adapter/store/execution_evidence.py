@@ -17,7 +17,15 @@ from nso_adapter.nso.origins import (
     SourceRef,
     UnsupportedOrigin,
 )
-from nso_adapter.nso.refusal_protocol import PREFIX, Refusal, RelatedSite, RowRef, parse_refusals, render_refusals
+from nso_adapter.nso.refusal_protocol import (
+    PREFIX,
+    Refusal,
+    RefusalProtocolError,
+    RowRef,
+    parse_refusals,
+    render_refusals,
+    stored_refusal,
+)
 
 
 def catalog_records(records: Iterable[Refusal]) -> list[dict]:
@@ -36,33 +44,18 @@ def catalog_records(records: Iterable[Refusal]) -> list[dict]:
     return result
 
 
-def _refusal_from_record(record: dict) -> Refusal:
-    related = record["related"]
-    site = (
-        None
-        if related is None
-        else RelatedSite(
-            related["family"], None if related["row"] is None else RowRef(**related["row"]), related["field"]
-        )
-    )
-    return Refusal(
-        record["family"],
-        RowRef(**record["row"]),
-        record["field"],
-        record["reason"],
-        record["message_id"],
-        record["message"],
-        site,
-    )
+def refusals_from_payload(payload: object) -> tuple[Refusal, ...]:
+    """Read recorded refusals with the text of the present catalog; raise RefusalProtocolError if one is unreadable."""
+    if not isinstance(payload, list) or not payload:
+        raise RefusalProtocolError("a recorded refusal payload holds no records")
+    return tuple(stored_refusal(record) for record in payload)
 
 
 def validate_catalog_payload(payload: list[dict]) -> None:
-    valid = True
+    """Refuse a new payload that is not the exact rendering of the present catalog."""
     try:
-        for record in payload:
-            if catalog_records((_refusal_from_record(record),)) != [record]:
-                valid = False
-    except (ValueError, KeyError, TypeError, AttributeError):
+        valid = payload == [] or catalog_records(refusals_from_payload(payload)) == payload
+    except RefusalProtocolError:
         valid = False
     if not valid:
         raise ValueError("Refusal evidence must use the codec catalog")
@@ -194,11 +187,6 @@ def origins_from_records(records: list[dict]) -> OriginIndex:
             fence,
         )
     return origins
-
-
-def refusals_from_payload(payload: list[dict]) -> tuple[Refusal, ...]:
-    validate_catalog_payload(payload)
-    return tuple(_refusal_from_record(record) for record in payload)
 
 
 def attributed_catalog_records(attributed, origins: OriginIndex, sender_phase: str) -> list[dict]:

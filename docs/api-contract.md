@@ -3525,7 +3525,10 @@ logical row. Consumers must join each outcome to its frozen accepted payload. Th
 never settle a child from a carrier aggregate or overwrite a successor's acceptance.
 
 Each refusal has `family`, `row`, `field`, `reason`, `message_id`, `message`, and `related`.
-The reason and message come from the canonical catalog. Logical outcome refusals name their
+The `message_id` identifies the refusal. The reason and message are those of the canonical
+catalog at the time of the record. The evidence is immutable, so a later catalog change does
+not change them. A consumer must not compare them with its own catalog: it takes the text for
+display from its own catalog entry of the `message_id`. Logical outcome refusals name their
 exact cause. `result.refusals` also contains fully attributed document causes, with
 `logical_rows`, `provenance` (`current`, `retained`, or `prior`), and `sender_phase`
 (`pre_commit_dry_run`, `commit`, or `post_commit_verification`). A passive or retained
@@ -3548,6 +3551,7 @@ A durable prepared attempt precedes every mutating device-intent PUT. Safe respo
 checkpoints and commit acknowledgement precede terminal settlement. A validated commit
 refusal fails named logical rows and gives every other attempted logical row `not_applied`.
 Attribution failure records a safe `attribution_failed` job error and makes all attempted rows `unavailable`.
+A recorded refusal that the present catalog cannot read (for example a removed `message_id`) has the same result.
 It restores only attempt-owned deploying state. It preserves prior successful timestamps
 and unnamed errors. Protocol faults and unresolved delivery produce `unavailable`.
 A post-commit verification refusal does not prove rollback of the acknowledged commit.
