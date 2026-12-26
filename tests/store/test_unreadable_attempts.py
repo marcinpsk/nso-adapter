@@ -385,6 +385,9 @@ TOMBSTONES = "static_route_tombstone"
         pytest.param(_put("retired", TOMBSTONES, 0), id="row_text"),
         pytest.param(_put(GONE, "_execution"), id="no_execution"),
         pytest.param(_put([], "_execution", "proof"), id="proof_list"),
+        pytest.param(_put({"interfaces": ["retired"]}, "_execution", "proof"), id="proof_interfaces_list"),
+        pytest.param(_put({"interfaces": {"1": "retired"}}, "_execution", "proof"), id="proof_interface_text"),
+        pytest.param(_put({}, "_execution", "operation"), id="operation_plane"),
         pytest.param(_put(["retired"]), id="fragment_list"),
     ],
 )

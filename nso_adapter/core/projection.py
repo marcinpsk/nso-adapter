@@ -1176,12 +1176,14 @@ def compose_section_execution(section: str, contributions: list[tuple[str, dict]
         if not isinstance(frozen, dict):
             raise StoredEvidenceError(f"section {section!r} stream {stream!r} contributes an unfrozen fragment")
         if "operation" in frozen:
-            raise ValueError(
+            raise StoredEvidenceError(
                 f"section {section!r} stream {stream!r} contributes a fragment carrying an operation plane"
             )
         contexts[stream] = section_context({section: fragment}, section)
         for key, value in (section_proof({section: fragment}, section) or {}).items():
             if key == "interfaces":
+                if not isinstance(value, dict) or not all(isinstance(record, dict) for record in value.values()):
+                    raise StoredEvidenceError(f"section {section!r} stream {stream!r} has invalid interface proof")
                 merged = proof.setdefault("interfaces", {})
                 for interface_key, record in value.items():
                     try:
