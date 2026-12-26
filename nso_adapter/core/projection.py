@@ -1033,7 +1033,8 @@ async def _freeze_interface_proof(db: AsyncSession, device_id: int, stream: str,
 
 
 def _section_execution(document: dict, section: str) -> dict:
-    execution = (document.get(section) or {}).get(EXECUTION_KEY)
+    fragment = document.get(section)
+    execution = fragment.get(EXECUTION_KEY) if isinstance(fragment, dict) else None
     if not isinstance(execution, dict):
         raise StoredEvidenceError(f"document section {section!r} has no execution metadata")
     return execution
@@ -1054,6 +1055,8 @@ def section_context(document: dict, section: str) -> dict:
     ned_id = context["ned_id"]
     if ned_id is not None and not isinstance(ned_id, str):
         raise StoredEvidenceError(f"document section {section!r} records a non-string ned_id")
+    if not isinstance(context["dialect"], str):
+        raise StoredEvidenceError(f"document section {section!r} records a non-string dialect")
     unregistered = None
     try:
         community_dialect_by_name(context["dialect"])
@@ -1171,13 +1174,13 @@ def compose_section_execution(section: str, contributions: list[tuple[str, dict]
     for stream, fragment in contributions:
         frozen = fragment.get(EXECUTION_KEY)
         if not isinstance(frozen, dict):
-            raise ValueError(f"section {section!r} stream {stream!r} contributes an unfrozen fragment")
+            raise StoredEvidenceError(f"section {section!r} stream {stream!r} contributes an unfrozen fragment")
         if "operation" in frozen:
             raise ValueError(
                 f"section {section!r} stream {stream!r} contributes a fragment carrying an operation plane"
             )
         contexts[stream] = section_context({section: fragment}, section)
-        for key, value in (frozen.get("proof") or {}).items():
+        for key, value in (section_proof({section: fragment}, section) or {}).items():
             if key == "interfaces":
                 merged = proof.setdefault("interfaces", {})
                 for interface_key, record in value.items():
@@ -1401,21 +1404,19 @@ def hydrate_section(document: dict, section: str) -> dict[type, list]:
     may reach the store. The live rows are what an apply stamps — matched back by ``id``,
     which every snapshotted row carries.
 
-    A row that omits the primary key is refused: it would hydrate with ``id`` None, match no
-    live row, and let a successful device write report an all-zero bookkeeping outcome.
+    A row without an integer primary key is refused: it would match no live row, and let a
+    successful device write report an all-zero bookkeeping outcome.
     """
     if section not in document:
         raise ValueError(f"document does not carry section {section!r}")
     context = section_context(document, section)
-    tables = document[section] or {}
-    for table, records in fragment_tables(tables).items():
+    tables = fragment_tables(document[section])
+    for table, records in tables.items():
         validate_asn_rows(table, records, ned_id=context["ned_id"])
     allowed_models = {spec.model for spec in _SECTION_REGISTRY[section].tables}
     rows: dict[type, list] = {}
     row_records: dict[type, list[tuple[dict, object]]] = {}
     for table_name, serialized_rows in tables.items():
-        if table_name == EXECUTION_KEY:
-            continue
         model = _MODEL_BY_TABLE.get(table_name)
         if model is None:
             raise StoredEvidenceError(f"document section {section!r} names unknown table {table_name!r}")
@@ -1440,8 +1441,8 @@ def hydrate_section(document: dict, section: str) -> dict[type, list]:
                 if unreadable:
                     raise StoredEvidenceError(f"document row for {table_name!r} holds an unreadable {key!r}")
                 setattr(instance, key, restored)
-            if any(record.get(key) is None for key in keys):
-                raise StoredEvidenceError(f"document row for {table_name!r} omits the primary key {keys!r}")
+            if any(type(record.get(key)) is not int for key in keys):
+                raise StoredEvidenceError(f"document row for {table_name!r} has no integer primary key {keys!r}")
             built.append(instance)
             model_records.append((record, instance))
         rows[model] = built
@@ -1466,8 +1467,14 @@ def rows_by_table(section: str, hydrated: Mapping[type, list]) -> dict[str, list
 
 
 def fragment_tables(fragment: dict | None) -> dict[str, list[dict]]:
-    """Return a fragment's TABLES, without its execution metadata."""
-    return {table: rows for table, rows in (fragment or {}).items() if table != EXECUTION_KEY}
+    """Return a fragment's TABLES, without its execution metadata. Refuse one that is not a list of objects."""
+    if fragment is not None and not isinstance(fragment, dict):
+        raise StoredEvidenceError("a stored fragment is not an object")
+    tables = {table: rows for table, rows in (fragment or {}).items() if table != EXECUTION_KEY}
+    for table, rows in tables.items():
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise StoredEvidenceError(f"stored table {table!r} is not a list of objects")
+    return tables
 
 
 def fragment_context(fragment: dict | None) -> dict | None:

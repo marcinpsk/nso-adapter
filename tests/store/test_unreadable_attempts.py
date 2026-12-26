@@ -3,6 +3,7 @@
 """#1973: a stored attempt that this release cannot read ends alone; every recovery loop goes on."""
 
 import copy
+import json
 from contextlib import contextmanager
 from datetime import timedelta
 from types import SimpleNamespace
@@ -19,9 +20,8 @@ from nso_adapter.core.claim import (
     mark_failed_and_release,
     revoke_stale_claims,
 )
-from nso_adapter.core.projection import hydrate_section
 from nso_adapter.nso.execution_contract import validate_result
-from nso_adapter.store import execution_attempt_store, execution_bookkeeping
+from nso_adapter.store import execution_attempt_store
 from nso_adapter.store.execution_attempt_store import dispose_execution_attempt
 from nso_adapter.store.models import (
     DeploymentGeneration,
@@ -41,83 +41,126 @@ from tests.store.test_stored_refusals import _checkpoint, _healthy_job, create_c
 pytestmark = pytest.mark.anyio
 
 CHECKPOINTS = {"checkpoint_list": [], "checkpoint_text": "refused", "checkpoint_null": None, "checkpoint_empty": {}}
-#: The writer that an earlier release replaced, and the shape that it wrote.
-WRITERS = {
-    "membership_without_row": ("logical_record", lambda record: _without(record, "row")),
-    "membership_with_a_retired_member": ("logical_record", lambda record: {**record, "retired": 1}),
-    "membership_of_a_retired_stream": ("logical_record", lambda record: _of_stream(record, "retired_stream")),
-    "carriers_without_row": ("_carrier_records", lambda records: [_without(record, "row") for record in records]),
-    "origins_without_row": ("origin_records", lambda records: [_without(record, "row") for record in records]),
-    "origins_not_a_list": ("origin_records", lambda _records: {}),
-    "bookkeeping_of_a_retired_table": ("snapshot_bookkeeping", lambda records: _of_table(records, "retired_intent")),
-    "bookkeeping_of_a_retired_column": ("snapshot_bookkeeping", lambda records: _of_column(records, "retired")),
-    "bookkeeping_without_fence": ("snapshot_bookkeeping", lambda records: [_without(r, "fence") for r in records]),
+GONE = object()
+
+
+def _put(value, *path):
+    """Return a change that stores *value* at *path*, or removes that member."""
+
+    def change(stored):
+        if not path:
+            return value
+        changed = copy.deepcopy(stored)
+        target = changed
+        for step in path[:-1]:
+            target = target[step]
+        if value is GONE:
+            del target[path[-1]]
+        else:
+            target[path[-1]] = value
+        return changed
+
+    return change
+
+
+def _all(*changes):
+    def change(stored):
+        for each in changes:
+            stored = each(stored)
+        return stored
+
+    return change
+
+
+#: Every column of an attempt, its generation and its projection that names the stream.
+STREAM_COLUMNS = (
+    (
+        "stream_revisions",
+        "generation_authorities",
+        "logical_membership",
+        "attempted_carriers",
+        "safe_origins",
+        "prior_bookkeeping",
+    ),
+    ("stream_revisions", "source_push_seq"),
+    ("stream",),
+)
+
+
+def _of_a_retired_stream(stored):
+    return json.loads(json.dumps(stored).replace('"interface_config"', '"retired_stream"'))
+
+
+#: One child table that the fence of an interface row never has, under a column that is gone.
+RETIRED_PARENT = [{"table": "bgp_peer_af_intent", "parent_column": "retired", "rows": []}]
+#: The columns of an attempt that an earlier release, or a defect, left in another shape.
+ATTEMPTS = {
+    "membership_without_row": {"logical_membership": _put(GONE, 0, "row")},
+    "membership_with_a_retired_member": {"logical_membership": _put(1, 0, "retired")},
+    "membership_with_a_number_as_text": {"logical_membership": _put("7", 0, "frozen_revision")},
+    "membership_with_a_text_for_a_time": {"logical_membership": _put("yesterday", 0, "acceptance_identity")},
+    "membership_with_a_time_without_a_zone": {
+        "logical_membership": _put("2026-08-02T00:00:00", 0, "acceptance_identity")
+    },
+    "membership_with_another_time_form": {
+        "logical_membership": _put("2026-08-02T00:00:00Z", 0, "sources", 0, "accepted_at")
+    },
+    "membership_of_a_retired_stream": {
+        "logical_membership": _all(_put("retired", 0, "stream"), _put("retired", 0, "carrier", "stream"))
+    },
+    "membership_of_another_generation_revision": {
+        "logical_membership": _all(_put(8, 0, "frozen_revision"), _put(8, 0, "carrier", "frozen_revision")),
+        "attempted_carriers": _put(8, 0, "frozen_revision"),
+    },
+    "membership_twice": {"logical_membership": lambda records: records * 2},
+    "carriers_without_row": {"attempted_carriers": _put(GONE, 0, "row")},
+    "origins_without_row": {"safe_origins": _put(GONE, 0, "row")},
+    "origins_not_a_list": {"safe_origins": _put({})},
+    "origins_of_another_source": {"safe_origins": _put("b" * 64, 0, "logical_rows", 0, "carrier_content_identity")},
+    "bookkeeping_of_a_retired_table": {"prior_bookkeeping": _put("retired_intent", 0, "fence", "table")},
+    "bookkeeping_of_a_retired_column": {
+        "prior_bookkeeping": _put(["retired"], 0, "fence", "interface_context", "columns")
+    },
+    "bookkeeping_of_a_retired_parent": {"prior_bookkeeping": _put(RETIRED_PARENT, 0, "fence", "children")},
+    "bookkeeping_of_a_retired_state": {"prior_bookkeeping": _put("retired", 0, "attribute", "prior_sync_state")},
+    "bookkeeping_without_fence": {"prior_bookkeeping": _put(GONE, 0, "fence")},
 }
-PARTS = (*CHECKPOINTS, *WRITERS, "document_with_a_retired_column")
+#: The document of a generation: the realistic case is a column that a migration removed.
+ROUTES = ("static_route", "static_route_intent")
+DOCUMENTS = {
+    "document_null": _put(None),
+    "document_section_list": _put(["retired"], "static_route"),
+    "document_section_text": _put("retired", "static_route"),
+    "document_table_null": _put(None, *ROUTES),
+    "document_table_object": _put({}, *ROUTES),
+    "document_row_text": _put("retired", *ROUTES, 0),
+    "document_row_id_list": _put([1], *ROUTES, 0, "id"),
+    "document_dialect_list": _put([], "static_route", "_execution", "context", "dialect"),
+    "document_dialect_retired": _put("retired", "static_route", "_execution", "context", "dialect"),
+    "document_column_retired": _put(1, *ROUTES, 0, "retired_column"),
+    "document_time_unreadable": _put("yesterday", *ROUTES, 0, "accepted_at"),
+}
+PARTS = (*CHECKPOINTS, *ATTEMPTS, "membership_and_generation_of_a_retired_stream", *DOCUMENTS)
 
 
-def _without(record, member):
-    return {key: value for key, value in record.items() if key != member}
-
-
-def _of_stream(record, stream):
-    return {**record, "stream": stream, "carrier": {**record["carrier"], "stream": stream}}
-
-
-def _of_table(records, table):
-    return [{**record, "fence": {**record["fence"], "table": table}} for record in records]
-
-
-def _of_column(records, column):
-    changed = copy.deepcopy(records)
-    for record in changed:
-        record["fence"]["interface_context"]["columns"].append(column)
-    return changed
-
-
-@contextmanager
-def _earlier_writer(part):
-    """Let one writer of the preparation store the shape of an earlier release."""
-    name, change = WRITERS[part]
-    present = getattr(execution_attempt_store, name)
-
-    async def snapshot(*args):
-        return change(await present(*args))
-
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(
-            execution_attempt_store,
-            name,
-            snapshot if name == "snapshot_bookkeeping" else lambda value: change(present(value)),
-        )
-        yield
-
-
-@contextmanager
-def _earlier_schema():
-    """Freeze a document under a schema whose static-route table still has one more column."""
-
-    def hydrate(document, section):
-        known = copy.deepcopy(document)
-        for row in known[section]["static_route_intent"]:
-            del row["retired_column"]
-        return hydrate_section(known, section)
-
-    present = disposition._row_dict
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(disposition, "_row_dict", lambda row: {**present(row), "retired_column": 1})
-        patch.setattr(execution_bookkeeping, "hydrate_section", hydrate)
-        patch.setattr("nso_adapter.core.projection.hydrate_section", hydrate)
-        yield
+async def _rewrite(db, record, changes):
+    """Store another shape in columns that the present writers and triggers keep immutable."""
+    table = record.__tablename__
+    await db.execute(sa.text(f"ALTER TABLE {table} DISABLE TRIGGER USER"))
+    values = {column: change(getattr(record, column)) for column, change in changes.items()}
+    await db.execute(sa.update(type(record)).where(type(record).id == record.id).values(**values))
+    await db.execute(sa.text(f"ALTER TABLE {table} ENABLE TRIGGER USER"))
+    await db.commit()
+    await db.refresh(record)
 
 
 async def _unreadable(db, part):
     """Leave one interrupted attempt behind whose *part* this release cannot read."""
-    if part == "document_with_a_retired_column":
-        with _earlier_schema():
-            _device, job, generation, token, *_rest, attempt, _client, _transport = await disposition._route_baseline(
-                db, acknowledge=False
-            )
+    if part in DOCUMENTS:
+        _device, job, generation, token, *_rest, attempt, _client, _transport = await disposition._route_baseline(
+            db, acknowledge=False
+        )
+        await _rewrite(db, generation, {"document": DOCUMENTS[part]})
         return SimpleNamespace(job=job, generation=generation, attempt=attempt, token=token, row=None, state=None)
     seeded = await _seed(db, attribute=True)
     job, generation, row, state, token, _origins, _logical = seeded
@@ -128,8 +171,13 @@ async def _unreadable(db, part):
         attempt.response_phase, attempt.phase = "commit", "response_recorded"
         await db.commit()
     else:
-        with _earlier_writer(part):
-            attempt = await _checkpoint(db, seeded, "earlier_text", "commit")
+        attempt = await _checkpoint(db, seeded, "earlier_text", "commit")
+        if part in ATTEMPTS:
+            await _rewrite(db, attempt, ATTEMPTS[part])
+        else:
+            projection = await db.scalar(sa.select(DeviceProjectionStream))
+            for record, columns in zip((attempt, generation, projection), STREAM_COLUMNS, strict=True):
+                await _rewrite(db, record, dict.fromkeys(columns, _of_a_retired_stream))
     return SimpleNamespace(job=job, generation=generation, attempt=attempt, token=token, row=row, state=state)
 
 
@@ -189,7 +237,7 @@ async def test_an_unreadable_part_ends_only_its_own_attempt(db_session, debug_lo
     expected = [] if part.startswith(("membership", "carriers")) else [("unavailable", [])]
     assert [(outcome.disposition, outcome.refusals) for outcome in outcomes] == expected
     assert [row["disposition"] for row in broken.job.result["row_outcomes"]] == [state for state, _causes in expected]
-    if part == "document_with_a_retired_column":
+    if part in DOCUMENTS:
         assert "static_route_results" not in broken.job.result
     else:
         await db_session.refresh(broken.row)
@@ -257,18 +305,32 @@ async def test_an_unreadable_attempt_keeps_its_claim_until_it_is_settled(db_sess
 
 @pytest.mark.parametrize("lane", ["periodic_tick", "startup"])
 @pytest.mark.parametrize("checkpoint", [[], "refused", None])
-async def test_an_unreadable_checkpoint_blocks_only_its_own_removal(adapter_client, db_session, lane, checkpoint):
+async def test_an_unreadable_checkpoint_blocks_only_its_own_removal(
+    adapter_client, db_session, debug_logs, lane, checkpoint
+):
     """The sweep reads the checkpoints of earlier removals, also of attempts that are terminal."""
     held, free = [await seed_device(nso_device_name=f"placeholder-{name}", netbox_device_id=None) for name in "ab"]
     tombstone = await _seed_tombstone(held, route_id=7)
     await _seed_tombstone(free, route_id=8)
-    db_session.add(_terminal_removal(held, tombstone, {"commit": checkpoint}, await _generation(db_session, held)))
+    attempt = _terminal_removal(held, tombstone, {"commit": checkpoint}, await _generation(db_session, held))
+    db_session.add(attempt)
     await db_session.commit()
 
     await _run(lane)
 
     assert await _removal_jobs(held) == [], "an unreadable response is not a proof that the removal did not run"
     assert len(await _removal_jobs(free)) == 1
+    logged = [record for record in debug_logs if record["event"] == "execution.removal_checkpoint_unreadable"]
+    assert logged == [
+        {
+            "event": "execution.removal_checkpoint_unreadable",
+            "log_level": "error",
+            "attempt_id": attempt.id,
+            "device_id": held,
+            "tombstone_id": tombstone,
+            "defect": "response_classification.commit: dict_type",
+        }
+    ]
 
 
 async def _generation(db, device_id):
@@ -310,8 +372,25 @@ def _terminal_removal(device_id, tombstone_id, classification, generation_id):
     )
 
 
+TOMBSTONES = "static_route_tombstone"
+
+
 @pytest.mark.parametrize("lane", ["periodic_tick", "startup"])
-async def test_an_unreadable_authorized_document_holds_only_its_own_sweep(adapter_client, db_session, debug_logs, lane):
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(_put(1, TOMBSTONES, 0, "retired_column"), id="retired_column"),
+        pytest.param(_put(None, TOMBSTONES), id="table_null"),
+        pytest.param(_put({}, TOMBSTONES), id="table_object"),
+        pytest.param(_put("retired", TOMBSTONES, 0), id="row_text"),
+        pytest.param(_put(GONE, "_execution"), id="no_execution"),
+        pytest.param(_put([], "_execution", "proof"), id="proof_list"),
+        pytest.param(_put(["retired"]), id="fragment_list"),
+    ],
+)
+async def test_an_unreadable_authorized_document_holds_only_its_own_sweep(
+    adapter_client, db_session, debug_logs, lane, change
+):
     held, free = [await seed_device(nso_device_name=f"placeholder-{name}", netbox_device_id=None) for name in "ab"]
     await _seed_tombstone(held, route_id=7)
     await _seed_tombstone(free, route_id=8)
@@ -320,10 +399,7 @@ async def test_an_unreadable_authorized_document_holds_only_its_own_sweep(adapte
             DeviceProjectionStream.device_id == held, DeviceProjectionStream.stream == "static_route"
         )
     )
-    document = copy.deepcopy(stream.authorized_document)
-    for record in document["static_route_tombstone"]:
-        record["retired_column"] = 1
-    stream.authorized_document = document
+    stream.authorized_document = change(stream.authorized_document)
     await db_session.commit()
 
     await _run(lane)
@@ -332,6 +408,24 @@ async def test_an_unreadable_authorized_document_holds_only_its_own_sweep(adapte
     assert len(await _removal_jobs(free)) == 1
     logged = [record for record in debug_logs if record["event"] == "tombstone_sweep.stored_document_unreadable"]
     assert [record["device_id"] for record in logged] == [held]
+
+
+async def test_a_snapshot_of_a_row_outside_the_membership_is_not_restored(db_session):
+    """The snapshot is readable, but no outcome says that its row was not applied."""
+    seeded = await _seed(db_session, attribute=True)
+    job, state = seeded[0], seeded[3]
+    await create_counter(db_session, job.device_id)
+    attempt = await _prepare(db_session, seeded)
+    await _rewrite(db_session, attempt, {"prior_bookkeeping": _put("Ethernet2", 0, "contributors", 0, "row", "key")})
+    await _expire(db_session)
+
+    await revoke_stale_claims()
+
+    for record in (job, attempt, state):
+        await db_session.refresh(record)
+    assert (job.status, job.error["code"], attempt.phase) == (JobStatus.failed, "unavailable", "terminal")
+    assert [outcome.disposition for outcome in await db_session.scalars(sa.select(RowOutcome))] == ["unavailable"]
+    assert state.sync_state == SyncState.deploying
 
 
 async def test_an_unreadable_origin_history_does_not_stop_the_next_apply(db_session, debug_logs):

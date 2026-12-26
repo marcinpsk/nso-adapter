@@ -572,6 +572,8 @@ def unsent_execution_result(
 
 def _frozen_routes(generation: DeploymentGeneration) -> list[StaticRouteIntent]:
     """Read the static-route rows of a generation's document."""
+    if not isinstance(generation.document, dict):
+        raise StoredEvidenceError("document: not an object")
     if "static_route" not in generation.document:
         return []
     return hydrate_section(generation.document, "static_route").get(StaticRouteIntent, [])

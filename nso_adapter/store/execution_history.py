@@ -233,8 +233,16 @@ async def automatic_removal_reissue_blocked(db: AsyncSession, device_id: int, to
     for attempt in attempts:
         try:
             checkpoints = checkpoints_from_record(attempt.response_classification).values()
-        except StoredEvidenceError:
-            return True  # Fail closed: an unreadable response proves no delivery.
+        except StoredEvidenceError as exc:
+            # Fail closed: an unreadable response proves no delivery.
+            logger.error(
+                "execution.removal_checkpoint_unreadable",
+                attempt_id=attempt.id,
+                device_id=device_id,
+                tombstone_id=tombstone_id,
+                defect=str(exc),
+            )
+            return True
         if any(checkpoint["kind"] in {"refused", "unavailable", "protocol_fault"} for checkpoint in checkpoints):
             return True
         if not checkpoints or attempt.commit_acknowledged:

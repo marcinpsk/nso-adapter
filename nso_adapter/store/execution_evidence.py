@@ -34,7 +34,8 @@ from nso_adapter.store.json_codec import StoredEvidenceError
 
 
 def _timestamp(value: str) -> str:
-    if datetime.fromisoformat(value).isoformat() != value:
+    parsed = datetime.fromisoformat(value)
+    if parsed.utcoffset() is None or parsed.isoformat() != value:
         raise ValueError("not the stored form of a timestamp")
     return value
 
@@ -79,7 +80,7 @@ class LogicalRecord(TypedDict):
     row: RowRecord
     source_push_seq: int | None
     frozen_revision: int | None
-    acceptance_identity: str | None
+    acceptance_identity: Timestamp | None
     generation_id: int | None
     settlement_cohort: int | None
     carrier: CarrierRecord
