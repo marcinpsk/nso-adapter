@@ -16,6 +16,7 @@ from nso_adapter.nso.refusals import DefiniteRefusal
 from nso_adapter.store.device_settle import create_counter
 from nso_adapter.store.execution_attempt_store import dispose_execution_attempt, record_classified_response
 from nso_adapter.store.execution_evidence import refusals_from_payload
+from nso_adapter.store.json_codec import StoredEvidenceError
 from nso_adapter.store.models import (
     Device,
     DeviceClaim,
@@ -151,7 +152,7 @@ async def test_recovery_ends_an_unreadable_refusal_and_goes_on(db_session, debug
     assert job.result["commit_acknowledged"] is (phase == "post_commit_verification")
     assert state.sync_state == SyncState.in_sync
     assert (row.last_apply_at, row.last_apply_error) == (APPLIED, {"code": "prior"})
-    logged = [record for record in debug_logs if record["event"] == "execution.stored_refusal_unreadable"]
+    logged = [record for record in debug_logs if record["event"] == "execution.stored_evidence_unreadable"]
     assert [(record["attempt_id"], record["job_id"]) for record in logged] == [(attempt.id, job.id)]
 
 
@@ -196,8 +197,8 @@ async def test_readers_serve_an_earlier_text_verbatim(adapter_client, db_session
 
 
 @pytest.mark.parametrize("payload", [None, {}, [], "refused", [None], [{"family": "interface"}]])
-async def test_a_stored_payload_without_records_is_a_protocol_error(payload):
-    with pytest.raises(protocol.RefusalProtocolError):
+async def test_a_stored_payload_without_records_is_unreadable(payload):
+    with pytest.raises(StoredEvidenceError):
         refusals_from_payload(payload)
 
 

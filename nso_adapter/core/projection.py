@@ -66,6 +66,7 @@ from nso_adapter.nso.apply import (
     encode_vlan,
 )
 from nso_adapter.nso.origins import EncodedSection
+from nso_adapter.store.json_codec import StoredEvidenceError
 from nso_adapter.store.models import (
     BfdIntent,
     BgpAfIntent,
@@ -537,7 +538,7 @@ def _spec_or_refuse(table: str) -> _Spec:
     """
     spec = _SPEC_BY_TABLE.get(table)
     if spec is None:
-        raise ValueError(f"unknown projection table {table!r}")
+        raise StoredEvidenceError(f"unknown projection table {table!r}")
     return spec
 
 
@@ -1034,7 +1035,7 @@ async def _freeze_interface_proof(db: AsyncSession, device_id: int, stream: str,
 def _section_execution(document: dict, section: str) -> dict:
     execution = (document.get(section) or {}).get(EXECUTION_KEY)
     if not isinstance(execution, dict):
-        raise ValueError(f"document section {section!r} has no execution metadata")
+        raise StoredEvidenceError(f"document section {section!r} has no execution metadata")
     return execution
 
 
@@ -1049,15 +1050,15 @@ def section_context(document: dict, section: str) -> dict:
 
     context = _section_execution(document, section).get("context")
     if not isinstance(context, dict) or set(context) != {"ned_id", "dialect"}:
-        raise ValueError(f"document section {section!r} has an invalid execution context")
+        raise StoredEvidenceError(f"document section {section!r} has an invalid execution context")
     ned_id = context["ned_id"]
     if ned_id is not None and not isinstance(ned_id, str):
-        raise ValueError(f"document section {section!r} records a non-string ned_id")
+        raise StoredEvidenceError(f"document section {section!r} records a non-string ned_id")
     unregistered = None
     try:
         community_dialect_by_name(context["dialect"])
     except ValueError:
-        unregistered = ValueError(f"document section {section!r} names an unregistered dialect")
+        unregistered = StoredEvidenceError(f"document section {section!r} names an unregistered dialect")
     if unregistered is not None:
         raise unregistered
     return context
@@ -1067,7 +1068,7 @@ def section_proof(document: dict, section: str) -> dict | None:
     """Return *section*'s recorded proof metadata, or ``None`` when it declares none."""
     proof = _section_execution(document, section).get("proof")
     if proof is not None and not isinstance(proof, dict):
-        raise ValueError(f"document section {section!r} has invalid proof metadata")
+        raise StoredEvidenceError(f"document section {section!r} has invalid proof metadata")
     return proof
 
 
@@ -1077,7 +1078,7 @@ def section_operation(document: dict, section: str) -> dict:
     if operation is None:
         return {}
     if not isinstance(operation, dict):
-        raise ValueError(f"document section {section!r} has an invalid operation plane")
+        raise StoredEvidenceError(f"document section {section!r} has an invalid operation plane")
     return operation
 
 
@@ -1417,9 +1418,9 @@ def hydrate_section(document: dict, section: str) -> dict[type, list]:
             continue
         model = _MODEL_BY_TABLE.get(table_name)
         if model is None:
-            raise ValueError(f"document section {section!r} names unknown table {table_name!r}")
+            raise StoredEvidenceError(f"document section {section!r} names unknown table {table_name!r}")
         if model not in allowed_models:
-            raise ValueError(f"document table {table_name!r} does not belong to section {section!r}")
+            raise StoredEvidenceError(f"document table {table_name!r} does not belong to section {section!r}")
         columns = {column.key: column for column in model.__table__.columns}
         keys = [column.key for column in model.__table__.primary_key.columns]
         built = []
@@ -1429,10 +1430,18 @@ def hydrate_section(document: dict, section: str) -> dict[type, list]:
             for key, value in record.items():
                 column = columns.get(key)
                 if column is None:
-                    raise ValueError(f"document row for {table_name!r} names unknown column {key!r}")
-                setattr(instance, key, _from_jsonable(value, column))
+                    raise StoredEvidenceError(f"document row for {table_name!r} names unknown column {key!r}")
+                try:
+                    restored = _from_jsonable(value, column)
+                except (ValueError, ArithmeticError):
+                    unreadable = True
+                else:
+                    unreadable = False
+                if unreadable:
+                    raise StoredEvidenceError(f"document row for {table_name!r} holds an unreadable {key!r}")
+                setattr(instance, key, restored)
             if any(record.get(key) is None for key in keys):
-                raise ValueError(f"document row for {table_name!r} omits the primary key {keys!r}")
+                raise StoredEvidenceError(f"document row for {table_name!r} omits the primary key {keys!r}")
             built.append(instance)
             model_records.append((record, instance))
         rows[model] = built

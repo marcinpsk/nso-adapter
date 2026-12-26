@@ -3551,7 +3551,10 @@ A durable prepared attempt precedes every mutating device-intent PUT. Safe respo
 checkpoints and commit acknowledgement precede terminal settlement. A validated commit
 refusal fails named logical rows and gives every other attempted logical row `not_applied`.
 Attribution failure records a safe `attribution_failed` job error and makes all attempted rows `unavailable`.
-A recorded refusal that the present catalog cannot read (for example a removed `message_id`) has the same result.
+Stored evidence that the adapter cannot read has the same result. Examples are a removed `message_id`, a checkpoint
+that is not an object, and a frozen document with a removed column. Only that attempt ends: recovery goes on with the
+next one. If the logical membership is unreadable, the rows are not known, and `row_outcomes`, `refusals` and
+`settlement_owners` are `[]`. A consumer must not take that result as an outcome of its rows.
 It restores only attempt-owned deploying state. It preserves prior successful timestamps
 and unnamed errors. Protocol faults and unresolved delivery produce `unavailable`.
 A post-commit verification refusal does not prove rollback of the acknowledged commit.
