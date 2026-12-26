@@ -6,8 +6,8 @@ The caller commits preparation before sending. It commits response checkpoints b
 settlement. The terminal writer owns outcomes, restoration, stamps, and lifecycle writes.
 """
 
-from collections.abc import Callable, Iterable, Sequence
-from typing import Literal, NamedTuple
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, Literal, NamedTuple
 
 import structlog
 from sqlalchemy import select
@@ -410,7 +410,7 @@ _EXIT_MESSAGES = {
 }
 
 
-def _identity(logical: dict) -> tuple:
+def _identity(logical: Mapping[str, Any]) -> tuple:
     return logical["stream"], logical["row"]["subject"], logical["row"]["key"], logical["settlement_cohort"]
 
 
