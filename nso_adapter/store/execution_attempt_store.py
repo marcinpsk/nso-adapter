@@ -490,6 +490,14 @@ def _stored_evidence(attempt: ApplyExecutionAttempt, generations: Sequence[Deplo
         message = "The stored execution evidence is unreadable"
     elif evidence[0] == "attribution_failed":
         message = "Refusal attribution failed"
+    if evidence[0] == "attribution_failed" and membership is not None:
+        # A row outside a readable membership gets no outcome, so its snapshot is not restored.
+        attempted = {_identity(logical.public_record()) for logical in membership}
+        snapshots = [
+            snapshot
+            for snapshot in snapshots or []
+            if all(_identity(logical) in attempted for logical in snapshot["contributors"])
+        ]
     error = {"code": "attribution_failed", "message": message, "detail": {}} if message is not None else None
     return _StoredEvidence(*evidence, membership or (), snapshots or [], routes or [], error)
 

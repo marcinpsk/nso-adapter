@@ -413,20 +413,49 @@ async def test_an_unreadable_authorized_document_holds_only_its_own_sweep(
     assert [record["device_id"] for record in logged] == [held]
 
 
-async def test_a_snapshot_of_a_row_outside_the_membership_is_not_restored(db_session):
-    """The snapshot is readable, but no outcome says that its row was not applied."""
+@pytest.mark.parametrize("stored", [[], "refused", 1, sa.JSON.NULL], ids=["list", "text", "number", "null"])
+async def test_the_database_refuses_a_classification_that_is_not_an_object(db_session, stored):
+    """No reader and no trigger can settle such an attempt, so it must never be stored."""
+    attempt = await _prepare(db_session, await _seed(db_session, attribute=True))
+
+    with pytest.raises(sa.exc.IntegrityError, match="ck_execution_attempt_response_classification"):
+        await _rewrite(db_session, attempt, {"response_classification": _put(stored)})
+
+
+async def test_a_snapshot_is_not_restored_when_the_readable_membership_is_empty(db_session):
+    """An empty membership is readable: it covers no row, unlike a membership that cannot be read."""
     seeded = await _seed(db_session, attribute=True)
     job, state = seeded[0], seeded[3]
     await create_counter(db_session, job.device_id)
     attempt = await _prepare(db_session, seeded)
-    await _rewrite(db_session, attempt, {"prior_bookkeeping": _put("Ethernet2", 0, "contributors", 0, "row", "key")})
+    changes = {"logical_membership": [], "attempted_carriers": [], "response_classification": {"commit": []}}
+    await _rewrite(db_session, attempt, {column: _put(value) for column, value in changes.items()})
     await _expire(db_session)
 
     await revoke_stale_claims()
 
     for record in (job, attempt, state):
         await db_session.refresh(record)
-    assert (job.status, job.error["code"], attempt.phase) == (JobStatus.failed, "unavailable", "terminal")
+    assert (job.status, job.error["code"], attempt.phase) == (JobStatus.failed, "attribution_failed", "terminal")
+    assert state.sync_state == SyncState.deploying
+
+
+@pytest.mark.parametrize(("classification", "code"), [({}, "unavailable"), ({"commit": []}, "attribution_failed")])
+async def test_a_snapshot_of_a_row_outside_the_membership_is_not_restored(db_session, classification, code):
+    """The snapshot is readable, but no outcome says that its row was not applied."""
+    seeded = await _seed(db_session, attribute=True)
+    job, state = seeded[0], seeded[3]
+    await create_counter(db_session, job.device_id)
+    attempt = await _prepare(db_session, seeded)
+    await _rewrite(db_session, attempt, {"prior_bookkeeping": _put("Ethernet2", 0, "contributors", 0, "row", "key")})
+    await _rewrite(db_session, attempt, {"response_classification": _put(classification)})
+    await _expire(db_session)
+
+    await revoke_stale_claims()
+
+    for record in (job, attempt, state):
+        await db_session.refresh(record)
+    assert (job.status, job.error["code"], attempt.phase) == (JobStatus.failed, code, "terminal")
     assert [outcome.disposition for outcome in await db_session.scalars(sa.select(RowOutcome))] == ["unavailable"]
     assert state.sync_state == SyncState.deploying
 
