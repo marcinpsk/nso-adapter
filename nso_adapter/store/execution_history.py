@@ -5,6 +5,7 @@
 from dataclasses import replace
 from typing import Literal
 
+import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,8 +21,11 @@ from nso_adapter.nso.origins import (
     content_digest,
 )
 from nso_adapter.nso.refusal_protocol import SUBJECTS, row_ref
-from nso_adapter.store.execution_evidence import origin_records, origins_from_records
+from nso_adapter.store.execution_evidence import checkpoints_from_record, origin_records, origins_from_records
+from nso_adapter.store.json_codec import StoredEvidenceError
 from nso_adapter.store.models import ApplyExecutionAttempt, DeploymentGeneration, GenerationMode
+
+logger = structlog.get_logger(__name__)
 
 
 def _fingerprints(entries: list[dict]) -> dict:
@@ -193,7 +197,12 @@ async def bind_historical_origins(
     )
     if attempt is None:
         return
-    baseline = origins_from_records(attempt.response_classification.get("origin_history", []))
+    try:
+        baseline = origins_from_records(attempt.response_classification.get("origin_history", []))
+    except StoredEvidenceError as exc:
+        # As for an attempt without history: a refusal of a historical row stays unattributed.
+        logger.error("execution.origin_history_unreadable", attempt_id=attempt.id, device_id=device_id, defect=str(exc))
+        baseline = OriginIndex()
     for retained in origins.retained:
         _bind_prior(origins, baseline, "static-route", retained.row, "retained", fingerprint=retained.entry_fingerprint)
     _retained_family(origins)
@@ -222,8 +231,19 @@ async def automatic_removal_reissue_blocked(db: AsyncSession, device_id: int, to
         )
     )
     for attempt in attempts:
-        checkpoints = [value for key, value in attempt.response_classification.items() if key != "origin_history"]
-        if any(checkpoint.get("kind") in {"refused", "unavailable", "protocol_fault"} for checkpoint in checkpoints):
+        try:
+            checkpoints = checkpoints_from_record(attempt.response_classification).values()
+        except StoredEvidenceError as exc:
+            # Fail closed: an unreadable response proves no delivery.
+            logger.error(
+                "execution.removal_checkpoint_unreadable",
+                attempt_id=attempt.id,
+                device_id=device_id,
+                tombstone_id=tombstone_id,
+                defect=str(exc),
+            )
+            return True
+        if any(checkpoint["kind"] in {"refused", "unavailable", "protocol_fault"} for checkpoint in checkpoints):
             return True
         if not checkpoints or attempt.commit_acknowledged:
             return True

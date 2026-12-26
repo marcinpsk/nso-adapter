@@ -6,8 +6,12 @@ import json
 from collections.abc import Iterable
 from dataclasses import asdict
 from datetime import datetime
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
+
+from pydantic import AfterValidator, Field, TypeAdapter, ValidationError
 
 from nso_adapter.nso.origins import (
+    FailureReason,
     LogicalRow,
     OriginBinding,
     OriginIndex,
@@ -17,7 +21,140 @@ from nso_adapter.nso.origins import (
     SourceRef,
     UnsupportedOrigin,
 )
-from nso_adapter.nso.refusal_protocol import PREFIX, Refusal, RelatedSite, RowRef, parse_refusals, render_refusals
+from nso_adapter.nso.refusal_protocol import (
+    PREFIX,
+    Refusal,
+    RefusalProtocolError,
+    RowRef,
+    parse_refusals,
+    render_refusals,
+    stored_refusal,
+)
+from nso_adapter.store.json_codec import StoredEvidenceError
+
+
+def _timestamp(value: str) -> str:
+    parsed = datetime.fromisoformat(value)
+    if parsed.utcoffset() is None or parsed.isoformat() != value:
+        raise ValueError("not the stored form of a timestamp")
+    return value
+
+
+Timestamp = Annotated[str, AfterValidator(_timestamp)]
+
+
+class RowRecord(TypedDict):
+    """One :class:`RowRef`."""
+
+    subject: str
+    key: str
+
+
+class SourceRecord(TypedDict):
+    """What :func:`source_record` stores."""
+
+    source_table: str
+    frozen_row_identity: Annotated[list[int], Field(min_length=1)]
+    content_identity: str
+    frozen_revision: int | None
+    accepted_at: Timestamp | None
+    live_stamp_join: Annotated[list[str | int], Field(min_length=2, max_length=2)] | None
+
+
+class CarrierRecord(TypedDict):
+    """What :meth:`SettlementOwner.public_record` stores."""
+
+    stream: str
+    row: RowRecord
+    source_push_seq: int | None
+    frozen_revision: int | None
+    accepted_at: Timestamp | None
+    generation_id: int | None
+    settlement_cohort: int | None
+
+
+class LogicalRecord(TypedDict):
+    """What :func:`logical_record` stores."""
+
+    stream: str
+    row: RowRecord
+    source_push_seq: int | None
+    frozen_revision: int | None
+    acceptance_identity: Timestamp | None
+    generation_id: int | None
+    settlement_cohort: int | None
+    carrier: CarrierRecord
+    sources: list[SourceRecord]
+    carrier_content_identity: str
+    carrier_source_table: str
+
+
+class AuthorityRecord(TypedDict):
+    """One :class:`RemovalAuthority`."""
+
+    generation_id: int
+    stream: str
+    frozen_revision: int
+    operation: Literal["removal", "clear"]
+    row: RowRecord
+    fields: list[str]
+
+
+class BoundOriginRecord(TypedDict):
+    """One :class:`OriginBinding` under its :class:`OriginKey`."""
+
+    family: str
+    row: RowRecord
+    field: str | None
+    stream: str
+    construct: str
+    provenance: Literal["current", "retained", "prior"]
+    sources: list[SourceRecord]
+    logical_rows: list[LogicalRecord]
+    baseline_attempt_id: NotRequired[int | None]
+    entry_fingerprint: NotRequired[str | None]
+    authority: NotRequired[AuthorityRecord | None]
+
+
+class UnsupportedOriginRecord(TypedDict):
+    """One :class:`OriginKey` that no refusal can be attributed to."""
+
+    family: str
+    row: RowRecord
+    field: str | None
+    unsupported_reason: FailureReason
+    logical_rows: list[LogicalRecord]
+
+
+class UnsupportedSubjectRecord(TypedDict):
+    """One subject that no refusal can be attributed to."""
+
+    subject: str
+    unsupported_reason: FailureReason
+    logical_rows: list[LogicalRecord]
+
+
+class CheckpointRecord(TypedDict):
+    """One recorded response of a sender phase; the codec reads ``refusals``."""
+
+    kind: str
+    refusals: NotRequired[Any]
+    reason: NotRequired[str]
+
+
+_CHECKPOINTS = TypeAdapter(dict[str, CheckpointRecord])
+_LOGICALS = TypeAdapter(list[LogicalRecord])
+_ORIGINS = TypeAdapter(list[BoundOriginRecord | UnsupportedOriginRecord | UnsupportedSubjectRecord])
+
+
+def decode_stored[T](part: str, shape: TypeAdapter[T], stored: object) -> T:
+    """Return *stored* when it has exactly *shape*; raise StoredEvidenceError with the place, never the value."""
+    try:
+        return shape.validate_python(stored, strict=True, extra="forbid")
+    except ValidationError as exc:
+        defect = exc.errors(include_url=False, include_context=False, include_input=False)[0]
+    place = ".".join(str(step) for step in (part, *defect["loc"]))
+    raise StoredEvidenceError(f"{place}: {defect['type']}")
 
 
 def catalog_records(records: Iterable[Refusal]) -> list[dict]:
@@ -36,33 +173,28 @@ def catalog_records(records: Iterable[Refusal]) -> list[dict]:
     return result
 
 
-def _refusal_from_record(record: dict) -> Refusal:
-    related = record["related"]
-    site = (
-        None
-        if related is None
-        else RelatedSite(
-            related["family"], None if related["row"] is None else RowRef(**related["row"]), related["field"]
-        )
-    )
-    return Refusal(
-        record["family"],
-        RowRef(**record["row"]),
-        record["field"],
-        record["reason"],
-        record["message_id"],
-        record["message"],
-        site,
-    )
+def refusals_from_payload(payload: object) -> tuple[Refusal, ...]:
+    """Read recorded refusals with the text of the present catalog; raise StoredEvidenceError if one is unreadable."""
+    if not isinstance(payload, list) or not payload:
+        raise StoredEvidenceError("refusals: holds no records")
+    try:
+        return tuple(stored_refusal(record) for record in payload)
+    except RefusalProtocolError as exc:
+        defect = str(exc)
+    raise StoredEvidenceError(f"refusals: {defect}")
+
+
+def checkpoints_from_record(classification: dict) -> dict[str, CheckpointRecord]:
+    """Read the recorded responses of an attempt, without its origin history."""
+    recorded = {phase: value for phase, value in classification.items() if phase != "origin_history"}
+    return decode_stored("response_classification", _CHECKPOINTS, recorded)
 
 
 def validate_catalog_payload(payload: list[dict]) -> None:
-    valid = True
+    """Refuse a new payload that is not the exact rendering of the present catalog."""
     try:
-        for record in payload:
-            if catalog_records((_refusal_from_record(record),)) != [record]:
-                valid = False
-    except (ValueError, KeyError, TypeError, AttributeError):
+        valid = payload == [] or catalog_records(refusals_from_payload(payload)) == payload
+    except StoredEvidenceError:
         valid = False
     if not valid:
         raise ValueError("Refusal evidence must use the codec catalog")
@@ -86,7 +218,7 @@ def logical_record(logical: LogicalRow) -> dict:
     }
 
 
-def _source_from_record(record: dict) -> SourceRef:
+def _source_from_record(record: Any) -> SourceRef:
     return SourceRef(
         record["source_table"],
         tuple(record["frozen_row_identity"]),
@@ -97,7 +229,12 @@ def _source_from_record(record: dict) -> SourceRef:
     )
 
 
-def logical_from_record(record: dict) -> LogicalRow:
+def membership_from_records(records: object) -> tuple[LogicalRow, ...]:
+    """Read the frozen logical membership of an attempt."""
+    return tuple(_logical_from_record(record) for record in decode_stored("logical_membership", _LOGICALS, records))
+
+
+def _logical_from_record(record: LogicalRecord) -> LogicalRow:
     carrier = record["carrier"]
     sources = tuple(_source_from_record(source) for source in record["sources"])
     owner = SettlementOwner(
@@ -160,9 +297,11 @@ def origin_records(origins: OriginIndex) -> list[dict]:
     return records
 
 
-def origins_from_records(records: list[dict]) -> OriginIndex:
+def origins_from_records(records: object) -> OriginIndex:
+    """Read the origins that :func:`origin_records` stored."""
     origins = OriginIndex()
-    for record in records:
+    record: Any
+    for record in decode_stored("origins", _ORIGINS, records):
         if "family" not in record:
             origins.unsupported_subjects[record["subject"]] = UnsupportedOrigin(record["unsupported_reason"])
             continue
@@ -188,17 +327,12 @@ def origins_from_records(records: list[dict]) -> OriginIndex:
             tuple(_source_from_record(source) for source in record["sources"]),
             record["construct"],
             record["provenance"],
-            tuple(logical_from_record(logical) for logical in record["logical_rows"]),
+            tuple(_logical_from_record(logical) for logical in record["logical_rows"]),
             record.get("baseline_attempt_id"),
             record.get("entry_fingerprint"),
             fence,
         )
     return origins
-
-
-def refusals_from_payload(payload: list[dict]) -> tuple[Refusal, ...]:
-    validate_catalog_payload(payload)
-    return tuple(_refusal_from_record(record) for record in payload)
 
 
 def attributed_catalog_records(attributed, origins: OriginIndex, sender_phase: str) -> list[dict]:

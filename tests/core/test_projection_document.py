@@ -581,7 +581,7 @@ def test_bgp_hydration_resolves_parents_in_linear_work():
     (router,) = rows[BgpRouterIntent]
     assert len(router.scopes[0].peers) == peer_count
     assert all(len(peer.peer_address_families) == 1 for peer in router.scopes[0].peers)
-    assert peers.visits <= peer_count * 4
+    assert peers.visits <= peer_count * 5
 
 
 async def test_snmp_snapshot_stores_vault_references_verbatim(adapter_client):

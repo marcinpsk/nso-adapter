@@ -6,22 +6,43 @@ The caller commits preparation before sending. It commits response checkpoints b
 settlement. The terminal writer owns outcomes, restoration, stamps, and lifecycle writes.
 """
 
-from collections.abc import Iterable, Sequence
-from typing import Literal, NamedTuple
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, Literal, NamedTuple
 
+import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from nso_adapter.core.projection import section_operation, section_registry, stream_result_key
-from nso_adapter.nso.origins import AttributionFailure, LogicalRow, OriginIndex, content_digest, resolve_refusals
+from nso_adapter.core.projection import (
+    hydrate_section,
+    section_operation,
+    section_registry,
+    stream_result_key,
+    stream_section,
+)
+from nso_adapter.nso.origins import (
+    AttributedRefusal,
+    AttributionFailure,
+    LogicalRow,
+    OriginIndex,
+    content_digest,
+    resolve_refusals,
+)
 from nso_adapter.nso.refusal_protocol import Refusal
 from nso_adapter.nso.refusals import DefiniteRefusal, ErrorClassification, OrdinaryRejection, ProtocolFault, Unavailable
-from nso_adapter.store.execution_bookkeeping import restore_bookkeeping, snapshot_bookkeeping, stamp_refused_bookkeeping
+from nso_adapter.store.execution_bookkeeping import (
+    BookkeepingRecord,
+    bookkeeping_from_records,
+    restore_bookkeeping,
+    snapshot_bookkeeping,
+    stamp_refused_bookkeeping,
+)
 from nso_adapter.store.execution_evidence import (
     attributed_catalog_records,
     catalog_records,
-    logical_from_record,
+    checkpoints_from_record,
     logical_record,
+    membership_from_records,
     origin_records,
     origins_from_records,
     refusals_from_payload,
@@ -35,6 +56,7 @@ from nso_adapter.store.execution_history import (
 from nso_adapter.store.execution_history import (
     record_acknowledged_origins as record_acknowledged_origins,
 )
+from nso_adapter.store.json_codec import StoredEvidenceError
 from nso_adapter.store.models import (
     ApplyExecutionAttempt,
     DeploymentGeneration,
@@ -45,8 +67,11 @@ from nso_adapter.store.models import (
     JobStatus,
     JobType,
     RowOutcome,
+    StaticRouteIntent,
     StaticRouteTombstone,
 )
+
+logger = structlog.get_logger(__name__)
 
 
 class AttemptOwnershipLost(RuntimeError):
@@ -130,6 +155,32 @@ def validate_logical_membership(generations: Sequence[DeploymentGeneration], log
             raise ValueError("Logical membership does not match the frozen generation")
 
 
+def _carrier_records(logicals: Sequence[LogicalRow]) -> list[dict]:
+    return [
+        {**carrier.public_record(), "source_table": carrier.source_table, "content_identity": carrier.content_identity}
+        for carrier in dict.fromkeys(logical.carrier for logical in logicals)
+    ]
+
+
+def _attempted_membership(
+    attempt: ApplyExecutionAttempt, generations: Sequence[DeploymentGeneration]
+) -> tuple[LogicalRow, ...]:
+    """Read the frozen membership, and refuse one that this release cannot settle."""
+    logicals = membership_from_records(attempt.logical_membership)
+    defect = None
+    try:
+        validate_logical_membership(generations, logicals)
+        for logical in logicals:
+            stream_section(logical.stream)
+    except ValueError as exc:
+        defect = str(exc)
+    if defect is not None:
+        raise StoredEvidenceError(f"logical_membership: {defect}")
+    if attempt.attempted_carriers != _carrier_records(logicals):
+        raise StoredEvidenceError("attempted_carriers: not the carriers of the logical membership")
+    return logicals
+
+
 async def prepare_execution_attempt(
     db: AsyncSession,
     job_id: int,
@@ -145,7 +196,6 @@ async def prepare_execution_attempt(
     generation = generations[-1]
     logicals = tuple(logical_rows)
     validate_logical_membership(generations, logicals)
-    carriers = list(dict.fromkeys(logical.carrier for logical in logicals))
     tombstone_ids = (
         sorted(
             {
@@ -190,14 +240,7 @@ async def prepare_execution_attempt(
         manual_attempt_id=generation.apply_attempt_id,
         removal_tombstone_ids=tombstone_ids,
         logical_membership=[logical_record(logical) for logical in logicals],
-        attempted_carriers=[
-            {
-                **carrier.public_record(),
-                "source_table": carrier.source_table,
-                "content_identity": carrier.content_identity,
-            }
-            for carrier in carriers
-        ],
+        attempted_carriers=_carrier_records(logicals),
         safe_origins=origin_records(origins),
         prior_bookkeeping=await snapshot_bookkeeping(db, generation, origins, logicals),
     )
@@ -341,20 +384,14 @@ async def _restore_attempt_bookkeeping(db: AsyncSession, attempt: ApplyExecution
         (outcome.stream, outcome.row_subject, outcome.row_key, outcome.settlement_cohort): outcome.disposition
         for outcome in outcomes
     }
-    membership = {
-        (logical["stream"], logical["row"]["subject"], logical["row"]["key"], logical["settlement_cohort"])
-        for logical in attempt.logical_membership
-    }
+    membership = {_identity(logical) for logical in attempt.logical_membership}
     if set(dispositions) != membership:
         raise ValueError("Restoration requires the complete staged logical outcome set")
     unnamed = [
         snapshot
         for snapshot in attempt.prior_bookkeeping
         if all(
-            dispositions[
-                (logical["stream"], logical["row"]["subject"], logical["row"]["key"], logical["settlement_cohort"])
-            ]
-            in ("not_applied", "unavailable")
+            dispositions.get(_identity(logical)) in ("not_applied", "unavailable")
             for logical in snapshot["contributors"]
         )
     ]
@@ -373,38 +410,96 @@ _EXIT_MESSAGES = {
 }
 
 
-def _identity(logical: dict) -> tuple:
+def _identity(logical: Mapping[str, Any]) -> tuple:
     return logical["stream"], logical["row"]["subject"], logical["row"]["key"], logical["settlement_cohort"]
 
 
-def _disposition_evidence(attempt: ApplyExecutionAttempt) -> tuple[str, dict, list]:
+def _readable[T](attempt: ApplyExecutionAttempt, read: Callable[[], T]) -> T | None:
+    """Read one stored part, or log its defect and return ``None``: it must stop nothing but this attempt."""
+    try:
+        return read()
+    except StoredEvidenceError as exc:
+        logger.error(
+            "execution.stored_evidence_unreadable", attempt_id=attempt.id, job_id=attempt.job_id, defect=str(exc)
+        )
+        return None
+
+
+def _attributed_refusals(
+    payload: object, origins: OriginIndex, membership: Sequence[LogicalRow]
+) -> tuple[AttributedRefusal, ...] | None:
+    """Join recorded refusals to their rows, or return ``None`` when one names no attempted row."""
+    attributed = resolve_refusals(refusals_from_payload(payload), origins)
+    if isinstance(attributed, AttributionFailure):
+        return None
+    attempted = {content_digest(logical.public_record()): logical for logical in membership}
+    for site in attributed:
+        for logical in site.logical_rows:
+            if attempted.get(content_digest(logical.public_record()), logical) != logical:
+                raise StoredEvidenceError("origins: a row contradicts the logical membership")
+    return attributed
+
+
+def _disposition_evidence(
+    attempt: ApplyExecutionAttempt, membership: Sequence[LogicalRow]
+) -> tuple[str, dict[str, list[Refusal]], list[dict]]:
     """Resolve complete durable attribution without reading live intent rows."""
-    phase = "commit" if "commit" in attempt.response_classification else "pre_commit_dry_run"
-    checkpoint = attempt.response_classification.get(phase, {})
-    if not attempt.commit_acknowledged and checkpoint.get("kind") == "refused":
-        records = refusals_from_payload(checkpoint["refusals"])
-        attributed = resolve_refusals(records, origins_from_records(attempt.safe_origins))
-        if isinstance(attributed, AttributionFailure):
+    checkpoints = checkpoints_from_record(attempt.response_classification)
+    phase = "commit" if "commit" in checkpoints else "pre_commit_dry_run"
+    if attempt.commit_acknowledged:
+        phase = "post_commit_verification"
+    kind = checkpoints[phase]["kind"] if phase in checkpoints else None
+    if kind == "refused":
+        origins = origins_from_records(attempt.safe_origins)
+        attributed = _attributed_refusals(checkpoints[phase].get("refusals"), origins, membership)
+        if attributed is None:
             return "attribution_failed", {}, []
-        causes: dict = {}
+        records = attributed_catalog_records(attributed, origins, phase)
+        if attempt.commit_acknowledged:
+            return "post_commit_unavailable", {}, records
+        causes: dict[str, list[Refusal]] = {}
         for site in attributed:
             for logical in site.logical_rows:
-                causes.setdefault(content_digest(logical.public_record()), []).extend(catalog_records((site.refusal,)))
-        document_records = attributed_catalog_records(attributed, origins_from_records(attempt.safe_origins), phase)
-        return "refused", causes, document_records
+                causes.setdefault(content_digest(logical.public_record()), []).append(site.refusal)
+        return "refused", causes, records
     if attempt.commit_acknowledged:
-        verification = attempt.response_classification.get("post_commit_verification", {})
-        verification_records: list[dict] = []
-        if verification.get("kind") == "refused":
-            origins = origins_from_records(attempt.safe_origins)
-            attributed = resolve_refusals(refusals_from_payload(verification["refusals"]), origins)
-            if isinstance(attributed, AttributionFailure):
-                return "attribution_failed", {}, []
-            verification_records = attributed_catalog_records(attributed, origins, "post_commit_verification")
-        return "post_commit_unavailable", {}, verification_records
-    if checkpoint.get("kind") == "rejected":
-        return "rejected", {}, []
-    return "unavailable", {}, []
+        return "post_commit_unavailable", {}, []
+    return "rejected" if kind == "rejected" else "unavailable", {}, []
+
+
+class _StoredEvidence(NamedTuple):
+    """The decoded evidence of one attempt. An unreadable part is empty and gives the error of the attempt."""
+
+    kind: str
+    causes: dict[str, list[Refusal]]
+    refusals: list[dict]
+    membership: tuple[LogicalRow, ...]
+    snapshots: list[BookkeepingRecord]
+    routes: list[StaticRouteIntent]
+    error: dict | None
+
+
+def _stored_evidence(attempt: ApplyExecutionAttempt, generations: Sequence[DeploymentGeneration]) -> _StoredEvidence:
+    membership = _readable(attempt, lambda: _attempted_membership(attempt, generations))
+    snapshots = _readable(attempt, lambda: bookkeeping_from_records(attempt.prior_bookkeeping))
+    routes = _readable(attempt, lambda: _frozen_routes(generations[-1]))
+    evidence = _readable(attempt, lambda: _disposition_evidence(attempt, membership or ()))
+    message = None
+    if membership is None or snapshots is None or routes is None or evidence is None:
+        evidence = "attribution_failed", {}, []
+        message = "The stored execution evidence is unreadable"
+    elif evidence[0] == "attribution_failed":
+        message = "Refusal attribution failed"
+    if evidence[0] == "attribution_failed" and membership is not None:
+        # A row outside a readable membership gets no outcome, so its snapshot is not restored.
+        attempted = {_identity(logical.public_record()) for logical in membership}
+        snapshots = [
+            snapshot
+            for snapshot in snapshots or []
+            if all(_identity(logical) in attempted for logical in snapshot["contributors"])
+        ]
+    error = {"code": "attribution_failed", "message": message, "detail": {}} if message is not None else None
+    return _StoredEvidence(*evidence, membership or (), snapshots or [], routes or [], error)
 
 
 class UnsentOutcome(NamedTuple):
@@ -477,26 +572,28 @@ def unsent_execution_result(
     ]
     carriers = [carrier.public_record() for carrier in dict.fromkeys(logical.carrier for logical in membership)]
     result = _outcome_result(carriers, outcomes, refusals=[], commit_acknowledged=False)
-    routes = route_outcome_results(generation, outcomes, error)
+    routes = route_outcome_results(_frozen_routes(generation), outcomes, error)
     if routes:
         result["static_route_results"] = routes
     return result
 
 
+def _frozen_routes(generation: DeploymentGeneration) -> list[StaticRouteIntent]:
+    """Read the static-route rows of a generation's document."""
+    if not isinstance(generation.document, dict):
+        raise StoredEvidenceError("document: not an object")
+    if "static_route" not in generation.document:
+        return []
+    return hydrate_section(generation.document, "static_route").get(StaticRouteIntent, [])
+
+
 def route_outcome_results(
-    generation: DeploymentGeneration, outcomes: Sequence[Outcome], error: dict | None = None
+    rows: Sequence[StaticRouteIntent], outcomes: Sequence[Outcome], error: dict | None = None
 ) -> list[dict]:
     """Project the outcomes of the highest generation's static-route rows into per-route results."""
     from nso_adapter.core.apply import static_route_fingerprint
-    from nso_adapter.core.projection import hydrate_section
     from nso_adapter.core.static_route_plan import triple_of
-    from nso_adapter.store.models import StaticRouteIntent
 
-    rows = (
-        hydrate_section(generation.document, "static_route").get(StaticRouteIntent, [])
-        if "static_route" in generation.document
-        else []
-    )
     by_id = {
         source["frozen_row_identity"][0]: outcome
         for outcome in outcomes
@@ -571,7 +668,8 @@ async def dispose_execution_attempt(
         raise AttemptOwnershipLost("Execution attempt no longer owns this settlement")
     if attempt.phase == "terminal":
         return "terminal"
-    kind, causes, records = _disposition_evidence(attempt)
+    evidence = _stored_evidence(attempt, generations)
+    kind = evidence.kind
     if kind in {"unavailable", "attribution_failed"} and "delivery" not in attempt.response_classification:
         attempt.response_classification = {
             **attempt.response_classification,
@@ -579,26 +677,27 @@ async def dispose_execution_attempt(
         }
         attempt.phase = "response_recorded"
     outcomes = []
-    for frozen in attempt.logical_membership:
-        logical = logical_from_record(frozen)
-        row_causes = causes.get(content_digest(logical.public_record()), [])
+    for logical in evidence.membership:
+        row_causes = evidence.causes.get(content_digest(logical.public_record()), [])
         disposition: Literal["in_sync", "refused", "not_applied", "unavailable"] = (
             "refused" if row_causes else "not_applied" if kind in {"refused", "rejected"} else "unavailable"
         )
-        outcome = await _stage_outcome(db, attempt, logical, disposition, refusals_from_payload(row_causes))
+        outcome = await _stage_outcome(db, attempt, logical, disposition, row_causes)
         outcomes.append(outcome)
-    await _restore_attempt_bookkeeping(db, attempt)
+    if kind == "attribution_failed":
+        await restore_bookkeeping(db, attempt.device_id, evidence.snapshots)
+    else:
+        await _restore_attempt_bookkeeping(db, attempt)
     staged_causes = {_identity(outcome.logical_identity): outcome.refusals for outcome in outcomes if outcome.refusals}
-    await stamp_refused_bookkeeping(db, attempt.device_id, attempt.prior_bookkeeping, staged_causes)
+    await stamp_refused_bookkeeping(db, attempt.device_id, evidence.snapshots, staged_causes)
     result = _outcome_result(
-        attempt.attempted_carriers, outcomes, refusals=records, commit_acknowledged=attempt.commit_acknowledged
+        attempt.attempted_carriers if evidence.membership else [],
+        outcomes,
+        refusals=evidence.refusals,
+        commit_acknowledged=attempt.commit_acknowledged,
     )
-    job_error = (
-        {"code": "attribution_failed", "message": "Refusal attribution failed", "detail": {}}
-        if kind == "attribution_failed"
-        else terminal_error or {"code": kind, "message": _EXIT_MESSAGES[exit_reason], "detail": {}}
-    )
-    routes = route_outcome_results(generations[-1], outcomes, job_error)
+    job_error = evidence.error or terminal_error or {"code": kind, "message": _EXIT_MESSAGES[exit_reason], "detail": {}}
+    routes = route_outcome_results(evidence.routes, outcomes, job_error)
     if routes:
         result["static_route_results"] = routes
     from nso_adapter.core.claim import terminalize
@@ -637,9 +736,8 @@ async def complete_execution_result(
         raise ValueError("Terminal execution requires its prepared attempt")
     attempt = await _owned_attempt(db, attempt_id, job_id, run_attempt, token)
     outcomes = []
-    for frozen in attempt.logical_membership:
-        logical = logical_from_record(frozen)
-        disposition = dispositions.get(_identity(frozen), "unavailable")
+    for logical in membership_from_records(attempt.logical_membership):
+        disposition = dispositions.get(_identity(logical.public_record()), "unavailable")
         if disposition not in {"in_sync", "not_applied", "unavailable"}:
             raise ValueError("Completion requires a certified logical disposition")
         outcomes.append(await _stage_outcome(db, attempt, logical, disposition, ()))
