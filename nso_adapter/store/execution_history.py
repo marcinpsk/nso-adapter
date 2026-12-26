@@ -21,7 +21,12 @@ from nso_adapter.nso.origins import (
     content_digest,
 )
 from nso_adapter.nso.refusal_protocol import SUBJECTS, row_ref
-from nso_adapter.store.execution_evidence import checkpoints_from_record, origin_records, origins_from_records
+from nso_adapter.store.execution_evidence import (
+    checkpoints_from_record,
+    classification_from_record,
+    origin_records,
+    origins_from_records,
+)
 from nso_adapter.store.json_codec import StoredEvidenceError
 from nso_adapter.store.models import ApplyExecutionAttempt, DeploymentGeneration, GenerationMode
 
@@ -198,7 +203,8 @@ async def bind_historical_origins(
     if attempt is None:
         return
     try:
-        baseline = origins_from_records(attempt.response_classification.get("origin_history", []))
+        classification = classification_from_record(attempt.response_classification)
+        baseline = origins_from_records(classification.get("origin_history", []))
     except StoredEvidenceError as exc:
         # As for an attempt without history: a refusal of a historical row stays unattributed.
         logger.error("execution.origin_history_unreadable", attempt_id=attempt.id, device_id=device_id, defect=str(exc))

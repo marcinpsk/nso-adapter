@@ -184,9 +184,17 @@ def refusals_from_payload(payload: object) -> tuple[Refusal, ...]:
     raise StoredEvidenceError(f"refusals: {defect}")
 
 
-def checkpoints_from_record(classification: dict) -> dict[str, CheckpointRecord]:
+def classification_from_record(stored: object) -> dict:
+    """Return the stored classification; the store does not decode a document beyond the safe depth."""
+    if not isinstance(stored, dict):
+        raise StoredEvidenceError("response_classification: not a readable object")
+    return stored
+
+
+def checkpoints_from_record(classification: object) -> dict[str, CheckpointRecord]:
     """Read the recorded responses of an attempt, without its origin history."""
-    recorded = {phase: value for phase, value in classification.items() if phase != "origin_history"}
+    stored = classification_from_record(classification)
+    recorded = {phase: value for phase, value in stored.items() if phase != "origin_history"}
     return decode_stored("response_classification", _CHECKPOINTS, recorded)
 
 

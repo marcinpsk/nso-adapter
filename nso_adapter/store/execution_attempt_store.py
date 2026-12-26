@@ -125,8 +125,8 @@ def _generation_authorities(generations: list[DeploymentGeneration]) -> list[dic
         {
             "generation_id": generation.id,
             "document_digest": generation.digest,
-            "stream_revisions": dict(generation.stream_revisions),
-            "source_push_seq": dict(generation.source_push_seq),
+            "stream_revisions": generation.stream_revisions,
+            "source_push_seq": generation.source_push_seq,
             "settlement_cohort": generation.settlement_cohort,
         }
         for generation in generations
@@ -670,11 +670,10 @@ async def dispose_execution_attempt(
         return "terminal"
     evidence = _stored_evidence(attempt, generations)
     kind = evidence.kind
-    if kind in {"unavailable", "attribution_failed"} and "delivery" not in attempt.response_classification:
-        attempt.response_classification = {
-            **attempt.response_classification,
-            "delivery": {"kind": "unavailable", "reason": exit_reason},
-        }
+    recorded = attempt.response_classification
+    # An unreadable classification stays as it is stored: evidence is immutable.
+    if kind in {"unavailable", "attribution_failed"} and isinstance(recorded, dict) and "delivery" not in recorded:
+        attempt.response_classification = {**recorded, "delivery": {"kind": "unavailable", "reason": exit_reason}}
         attempt.phase = "response_recorded"
     outcomes = []
     for logical in evidence.membership:

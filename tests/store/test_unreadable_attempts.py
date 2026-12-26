@@ -3,6 +3,7 @@
 """#1973: a stored attempt that this release cannot read ends alone; every recovery loop goes on."""
 
 import copy
+import functools
 import json
 from contextlib import contextmanager
 from datetime import timedelta
@@ -23,6 +24,7 @@ from nso_adapter.core.claim import (
 from nso_adapter.nso.execution_contract import validate_result
 from nso_adapter.store import execution_attempt_store
 from nso_adapter.store.execution_attempt_store import dispose_execution_attempt
+from nso_adapter.store.json_codec import MAX_STORED_JSON_DEPTH
 from nso_adapter.store.models import (
     DeploymentGeneration,
     DeviceClaim,
@@ -93,6 +95,8 @@ def _of_a_retired_stream(stored):
 
 #: One child table that the fence of an interface row never has, under a column that is gone.
 RETIRED_PARENT = [{"table": "bgp_peer_af_intent", "parent_column": "retired", "rows": []}]
+#: A list that the store keeps as text, because it is nested deeper than the safe depth.
+TOO_DEEP = functools.reduce(lambda inner, _level: [inner], range(MAX_STORED_JSON_DEPTH + 1), [])
 #: The columns of an attempt that an earlier release, or a defect, left in another shape.
 ATTEMPTS = {
     "membership_without_row": {"logical_membership": _put(GONE, 0, "row")},
@@ -124,10 +128,16 @@ ATTEMPTS = {
     "bookkeeping_of_a_retired_parent": {"prior_bookkeeping": _put(RETIRED_PARENT, 0, "fence", "children")},
     "bookkeeping_of_a_retired_state": {"prior_bookkeeping": _put("retired", 0, "attribute", "prior_sync_state")},
     "bookkeeping_without_fence": {"prior_bookkeeping": _put(GONE, 0, "fence")},
+    "bookkeeping_too_deep": {"prior_bookkeeping": _put(TOO_DEEP)},
+    "carriers_too_deep": {"attempted_carriers": _put(TOO_DEEP)},
+    "classification_too_deep": {"response_classification": _put({"commit": TOO_DEEP})},
+    "membership_too_deep": {"logical_membership": _put(TOO_DEEP)},
+    "origins_too_deep": {"safe_origins": _put(TOO_DEEP)},
 }
 #: The document of a generation: the realistic case is a column that a migration removed.
 ROUTES = ("static_route", "static_route_intent")
 DOCUMENTS = {
+    "document_too_deep": _put(TOO_DEEP),
     "document_null": _put(None),
     "document_section_list": _put(["retired"], "static_route"),
     "document_section_text": _put("retired", "static_route"),
@@ -249,6 +259,26 @@ async def test_an_unreadable_part_ends_only_its_own_attempt(db_session, debug_lo
     assert [(record["attempt_id"], record["job_id"]) for record in logged] == [(broken.attempt.id, broken.job.id)]
 
 
+@pytest.mark.parametrize("stored", [TOO_DEEP, None], ids=["too_deep", "null"])
+@pytest.mark.parametrize("column", ["stream_revisions", "source_push_seq"])
+@pytest.mark.parametrize("lane", ["orphan_scan", "claim_revoke", "periodic_tick", "startup"])
+async def test_an_unreadable_generation_authority_holds_only_its_own_device(db_session, lane, column, stored):
+    """The authority is the proof of ownership, so the attempt is not settled without it."""
+    seeded = await _seed(db_session, attribute=True)
+    attempt = await _checkpoint(db_session, seeded, "earlier_text", "commit")
+    await _rewrite(db_session, seeded[1], {column: _put(sa.JSON.NULL if stored is None else stored)})
+    healthy = await _healthy_job(db_session)
+    await _expire(db_session, claimless=lane == "orphan_scan")
+
+    await _run(lane)
+
+    for record in (*seeded[:2], attempt, healthy):
+        await db_session.refresh(record)
+    assert healthy.status == JobStatus.queued, "one unreadable attempt must not hold the next device"
+    assert (seeded[0].status, seeded[1].status) == (JobStatus.failed, GenerationStatus.outcome_unknown)
+    assert attempt.phase == "response_recorded" and list(await db_session.scalars(sa.select(RowOutcome))) == []
+
+
 @contextmanager
 def _ownership_writes():
     """Record the order of the terminal job write, the claim release and the commit."""
@@ -304,9 +334,17 @@ async def test_an_unreadable_attempt_keeps_its_claim_until_it_is_settled(db_sess
 
 
 @pytest.mark.parametrize("lane", ["periodic_tick", "startup"])
-@pytest.mark.parametrize("checkpoint", [[], "refused", None])
+@pytest.mark.parametrize(
+    ("checkpoint", "defect"),
+    [
+        pytest.param([], ".commit: dict_type", id="list"),
+        pytest.param("refused", ".commit: dict_type", id="text"),
+        pytest.param(None, ".commit: dict_type", id="null"),
+        pytest.param(TOO_DEEP, ": not a readable object", id="too_deep"),
+    ],
+)
 async def test_an_unreadable_checkpoint_blocks_only_its_own_removal(
-    adapter_client, db_session, debug_logs, lane, checkpoint
+    adapter_client, db_session, debug_logs, lane, checkpoint, defect
 ):
     """The sweep reads the checkpoints of earlier removals, also of attempts that are terminal."""
     held, free = [await seed_device(nso_device_name=f"placeholder-{name}", netbox_device_id=None) for name in "ab"]
@@ -328,7 +366,7 @@ async def test_an_unreadable_checkpoint_blocks_only_its_own_removal(
             "attempt_id": attempt.id,
             "device_id": held,
             "tombstone_id": tombstone,
-            "defect": "response_classification.commit: dict_type",
+            "defect": f"response_classification{defect}",
         }
     ]
 
@@ -389,6 +427,7 @@ TOMBSTONES = "static_route_tombstone"
         pytest.param(_put({"interfaces": {"1": "retired"}}, "_execution", "proof"), id="proof_interface_text"),
         pytest.param(_put({}, "_execution", "operation"), id="operation_plane"),
         pytest.param(_put(["retired"]), id="fragment_list"),
+        pytest.param(_put(TOO_DEEP), id="fragment_too_deep"),
     ],
 )
 async def test_an_unreadable_authorized_document_holds_only_its_own_sweep(
@@ -460,7 +499,8 @@ async def test_a_snapshot_of_a_row_outside_the_membership_is_not_restored(db_ses
     assert state.sync_state == SyncState.deploying
 
 
-async def test_an_unreadable_origin_history_does_not_stop_the_next_apply(db_session, debug_logs):
+@pytest.mark.parametrize("history", [[{"family": "static-route"}], TOO_DEEP], ids=["shape", "too_deep"])
+async def test_an_unreadable_origin_history_does_not_stop_the_next_apply(db_session, debug_logs, history):
     """The history only names origins, so its loss is the state of a device without an earlier attempt."""
     (
         device,
@@ -475,11 +515,12 @@ async def test_an_unreadable_origin_history_does_not_stop_the_next_apply(db_sess
     ) = await disposition._route_baseline(db_session, acknowledge=False)
     attempt.response_classification = {
         "commit": {"kind": "acknowledged"},
-        "origin_history": [{"family": "static-route"}],
+        "origin_history": history,
     }
     attempt.response_phase, attempt.phase, attempt.commit_acknowledged = "commit", "response_recorded", True
     assert await dispose_execution_attempt(db_session, attempt.job_id, 1, token, "cancelled") == "settled"
     await db_session.commit()
+    await db_session.refresh(attempt)
     bound = dict(encoded.origins.bindings)
 
     await execution_attempt_store.bind_historical_origins(db_session, device.id, encoded.origins, generation)
