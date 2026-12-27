@@ -38,6 +38,7 @@ from nso_adapter.store.execution_bookkeeping import (
     stamp_refused_bookkeeping,
 )
 from nso_adapter.store.execution_evidence import (
+    CheckpointRecord,
     attributed_catalog_records,
     catalog_records,
     checkpoints_from_record,
@@ -288,6 +289,7 @@ async def record_classified_response(
 ) -> None:
     """Checkpoint safe classification and a separate commit acknowledgement."""
     attempt = await _owned_attempt(db, attempt_id, job_id, run_attempt, claim_token)
+    checkpoint: CheckpointRecord
     if isinstance(classification, DefiniteRefusal):
         if not classification.records:
             raise ValueError("A refusal checkpoint requires codec catalog records")
@@ -673,7 +675,8 @@ async def dispose_execution_attempt(
     recorded = attempt.response_classification
     # An unreadable classification stays as it is stored: evidence is immutable.
     if kind in {"unavailable", "attribution_failed"} and isinstance(recorded, dict) and "delivery" not in recorded:
-        attempt.response_classification = {**recorded, "delivery": {"kind": "unavailable", "reason": exit_reason}}
+        delivery: CheckpointRecord = {"kind": "unavailable", "reason": exit_reason}
+        attempt.response_classification = {**recorded, "delivery": delivery}
         attempt.phase = "response_recorded"
     outcomes = []
     for logical in evidence.membership:

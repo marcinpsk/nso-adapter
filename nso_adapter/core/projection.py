@@ -1413,17 +1413,20 @@ def hydrate_section(document: dict, section: str) -> dict[type, list]:
         raise ValueError(f"document does not carry section {section!r}")
     context = section_context(document, section)
     tables = fragment_tables(document[section])
-    for table, records in tables.items():
-        validate_asn_rows(table, records, ned_id=context["ned_id"])
     allowed_models = {spec.model for spec in _SECTION_REGISTRY[section].tables}
-    rows: dict[type, list] = {}
-    row_records: dict[type, list[tuple[dict, object]]] = {}
-    for table_name, serialized_rows in tables.items():
+    # Check table ownership before AS content: a foreign table is a stored-document defect, not a refusal.
+    for table_name in tables:
         model = _MODEL_BY_TABLE.get(table_name)
         if model is None:
             raise StoredEvidenceError(f"document section {section!r} names unknown table {table_name!r}")
         if model not in allowed_models:
             raise StoredEvidenceError(f"document table {table_name!r} does not belong to section {section!r}")
+    for table, records in tables.items():
+        validate_asn_rows(table, records, ned_id=context["ned_id"])
+    rows: dict[type, list] = {}
+    row_records: dict[type, list[tuple[dict, object]]] = {}
+    for table_name, serialized_rows in tables.items():
+        model = _MODEL_BY_TABLE[table_name]
         columns = {column.key: column for column in model.__table__.columns}
         keys = [column.key for column in model.__table__.primary_key.columns]
         built = []

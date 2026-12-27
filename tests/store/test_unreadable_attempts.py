@@ -42,7 +42,13 @@ from tests.store.test_stored_refusals import _checkpoint, _healthy_job, create_c
 
 pytestmark = pytest.mark.anyio
 
-CHECKPOINTS = {"checkpoint_list": [], "checkpoint_text": "refused", "checkpoint_null": None, "checkpoint_empty": {}}
+CHECKPOINTS = {
+    "checkpoint_list": [],
+    "checkpoint_text": "refused",
+    "checkpoint_null": None,
+    "checkpoint_empty": {},
+    "checkpoint_retired_kind": {"kind": "retired"},
+}
 GONE = object()
 
 
@@ -149,6 +155,7 @@ DOCUMENTS = {
     "document_dialect_retired": _put("retired", "static_route", "_execution", "context", "dialect"),
     "document_column_retired": _put(1, *ROUTES, 0, "retired_column"),
     "document_time_unreadable": _put("yesterday", *ROUTES, 0, "accepted_at"),
+    "document_table_of_another_section": _put([{"id": 1, "asn": "retired"}], "static_route", "bgp_router_intent"),
 }
 PARTS = (*CHECKPOINTS, *ATTEMPTS, "membership_and_generation_of_a_retired_stream", *DOCUMENTS)
 
@@ -341,6 +348,7 @@ async def test_an_unreadable_attempt_keeps_its_claim_until_it_is_settled(db_sess
         pytest.param("refused", ".commit: dict_type", id="text"),
         pytest.param(None, ".commit: dict_type", id="null"),
         pytest.param(TOO_DEEP, ": not a readable object", id="too_deep"),
+        pytest.param({"kind": "retired"}, ".commit.kind: literal_error", id="retired_kind"),
     ],
 )
 async def test_an_unreadable_checkpoint_blocks_only_its_own_removal(
@@ -428,6 +436,7 @@ TOMBSTONES = "static_route_tombstone"
         pytest.param(_put({}, "_execution", "operation"), id="operation_plane"),
         pytest.param(_put(["retired"]), id="fragment_list"),
         pytest.param(_put(TOO_DEEP), id="fragment_too_deep"),
+        pytest.param(_put([{"id": 1, "asn": "retired"}], "bgp_router_intent"), id="table_of_another_section"),
     ],
 )
 async def test_an_unreadable_authorized_document_holds_only_its_own_sweep(
@@ -450,6 +459,28 @@ async def test_an_unreadable_authorized_document_holds_only_its_own_sweep(
     assert len(await _removal_jobs(free)) == 1
     logged = [record for record in debug_logs if record["event"] == "tombstone_sweep.stored_document_unreadable"]
     assert [record["device_id"] for record in logged] == [held]
+
+
+@pytest.mark.parametrize("lane", ["orphan_scan", "claim_revoke", "periodic_tick", "startup"])
+async def test_an_attribute_snapshot_of_a_row_without_attributes_ends_only_its_own_attempt(db_session, lane):
+    """Only an interface row has attribute state, so a VLAN snapshot that names one is unreadable."""
+    seeded = await _seed(db_session)
+    job, generation, row = seeded[:3]
+    await create_counter(db_session, job.device_id)
+    attempt = await _prepare(db_session, seeded)
+    attribute = {"id": 1, "prior_sync_state": "in_sync", "expected": {}}
+    await _rewrite(db_session, attempt, {"prior_bookkeeping": _put(attribute, 0, "attribute")})
+    healthy = await _healthy_job(db_session)
+    await _expire(db_session, claimless=lane == "orphan_scan")
+
+    await _run(lane)
+
+    for record in (job, generation, attempt, healthy, row):
+        await db_session.refresh(record)
+    assert healthy.status == JobStatus.queued, "one unreadable attempt must not hold the next device"
+    assert (job.status, job.error["message"]) == (JobStatus.failed, "The stored execution evidence is unreadable")
+    assert generation.status == GenerationStatus.outcome_unknown and attempt.phase == "terminal"
+    assert (row.last_apply_at, row.last_apply_error) == (APPLIED, {"code": "prior"})
 
 
 @pytest.mark.parametrize("stored", [[], "refused", 1, sa.JSON.NULL], ids=["list", "text", "number", "null"])

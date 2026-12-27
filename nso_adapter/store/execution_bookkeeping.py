@@ -111,7 +111,13 @@ class BookkeepingRecord(TypedDict):
     contributors: list[ContributorRecord]
 
 
-_BOOKKEEPING = TypeAdapter(list[BookkeepingRecord])
+def _attribute_of_an_interface_row(record: BookkeepingRecord) -> BookkeepingRecord:
+    if record["attribute"] is not None and record["fence"]["table"] != InterfaceIntent.__tablename__:
+        raise ValueError("only an interface row has attribute state")
+    return record
+
+
+_BOOKKEEPING = TypeAdapter(list[Annotated[BookkeepingRecord, AfterValidator(_attribute_of_an_interface_row)]])
 
 
 def bookkeeping_from_records(records: object) -> list[BookkeepingRecord]:

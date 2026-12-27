@@ -134,10 +134,13 @@ class UnsupportedSubjectRecord(TypedDict):
     logical_rows: list[LogicalRecord]
 
 
+CheckpointKind = Literal["refused", "protocol_fault", "unavailable", "rejected", "verified", "acknowledged"]
+
+
 class CheckpointRecord(TypedDict):
     """One recorded response of a sender phase; the codec reads ``refusals``."""
 
-    kind: str
+    kind: CheckpointKind
     refusals: NotRequired[Any]
     reason: NotRequired[str]
 
