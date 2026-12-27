@@ -3,8 +3,9 @@
 """Private bookkeeping snapshots and live content fences for execution evidence."""
 
 from functools import cache
-from typing import Any
+from typing import Annotated, Any, NotRequired, TypedDict
 
+from pydantic import AfterValidator, TypeAdapter
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +18,7 @@ from nso_adapter.core.projection import (
     stream_section,
 )
 from nso_adapter.nso.origins import LogicalRow, OriginIndex, content_digest
+from nso_adapter.store.execution_evidence import RowRecord, decode_stored
 from nso_adapter.store.models import (
     DbInterface,
     DeploymentGeneration,
@@ -31,6 +33,90 @@ _SPECS = {spec.model: spec for section in section_registry().values() for spec i
 
 def _models() -> dict[str, Any]:
     return {spec.model.__tablename__: spec.model for section in section_registry().values() for spec in section.tables}
+
+
+def _known_table(name: str) -> str:
+    if name not in _models():
+        raise ValueError("not an intent table")
+    return name
+
+
+def _known_interface_column(name: str) -> str:
+    if name not in DbInterface.__table__.columns:
+        raise ValueError("not an interface column")
+    return name
+
+
+def _known_parent_column(group: Any) -> Any:
+    if group["parent_column"] not in _models()[group["table"]].__table__.columns:
+        raise ValueError("not a column of the child table")
+    return group
+
+
+IntentTable = Annotated[str, AfterValidator(_known_table)]
+
+
+class InterfaceContextRecord(TypedDict):
+    """The interface columns that an attribute fence compares."""
+
+    id: int
+    columns: list[Annotated[str, AfterValidator(_known_interface_column)]]
+    content_identity: str
+
+
+class ChildGroupRecord(TypedDict):
+    """The rows of one child table under one parent row."""
+
+    table: IntentTable
+    parent_column: str
+    rows: list["TreeRecord"]
+
+
+class TreeRecord(TypedDict):
+    """What :func:`_tree` stores."""
+
+    table: IntentTable
+    id: int
+    content_identity: str
+    children: list[Annotated[ChildGroupRecord, AfterValidator(_known_parent_column)]]
+    interface_context: NotRequired[InterfaceContextRecord]
+
+
+class AttributeRecord(TypedDict):
+    """The attribute state that the preparation changed."""
+
+    id: int
+    prior_sync_state: Annotated[str, AfterValidator(lambda value: SyncState(value).value)]
+    expected: dict[str, Any]
+
+
+class ContributorRecord(TypedDict):
+    """One logical row that decides whether the snapshot is restored."""
+
+    stream: str
+    row: RowRecord
+    settlement_cohort: int | None
+
+
+class BookkeepingRecord(TypedDict):
+    """What :func:`snapshot_bookkeeping` stores for one target row."""
+
+    stream: str
+    frozen_revision: int
+    writer_context_identity: str
+    fence: TreeRecord
+    prior: dict[str, Any]
+    expected: dict[str, Any]
+    attribute: AttributeRecord | None
+    contributors: list[ContributorRecord]
+
+
+_BOOKKEEPING = TypeAdapter(list[BookkeepingRecord])
+
+
+def bookkeeping_from_records(records: object) -> list[BookkeepingRecord]:
+    """Read the bookkeeping snapshots of an attempt."""
+    return decode_stored("prior_bookkeeping", _BOOKKEEPING, records)
 
 
 @cache

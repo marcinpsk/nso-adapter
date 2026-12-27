@@ -26,6 +26,7 @@ from nso_adapter.core.claim import acquire_claim, claim_session, lock_claim, rel
 from nso_adapter.core.jobs import create_dedicated_job
 from nso_adapter.core.request_flags import DETACH_MARKING
 from nso_adapter.core.static_route_plan import as_triple, triple_of
+from nso_adapter.store.json_codec import StoredEvidenceError
 from nso_adapter.store.models import Job, JobStatus, JobType, StaticRouteTombstone
 
 logger = structlog.get_logger(__name__)
@@ -194,4 +195,6 @@ async def sweep_tombstones(*, db: AsyncSession | None = None) -> int:
             # This ONE device has nothing authorized for the carrier to act on, which is a
             # data condition, not a sweeper fault. Every other device still drains.
             logger.warning("tombstone_sweep.no_authorized_section", device_id=device_id, error=str(exc))
+        except StoredEvidenceError as exc:
+            logger.error("tombstone_sweep.stored_document_unreadable", device_id=device_id, defect=str(exc))
     return created

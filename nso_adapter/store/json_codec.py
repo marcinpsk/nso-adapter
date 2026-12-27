@@ -8,6 +8,10 @@ from decimal import Decimal, InvalidOperation
 from typing import Any
 
 
+class StoredEvidenceError(ValueError):
+    """Stored JSON of an execution does not have the shape that this release reads."""
+
+
 class UnrepresentableJSONNumber:
     """Retain the number literal and prevent ordinary JSON serialization."""
 
