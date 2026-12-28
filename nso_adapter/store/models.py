@@ -831,6 +831,9 @@ class ApplyExecutionAttempt(Base):
             "response_phase IS NULL OR response_phase IN ('pre_commit_dry_run', 'commit', 'post_commit_verification')",
             name="ck_execution_attempt_response_phase",
         ),
+        CheckConstraint(
+            "jsonb_typeof(response_classification) = 'object'", name="ck_execution_attempt_response_classification"
+        ),
         Index("ix_execution_attempt_device_generation", "device_id", "generation_id"),
         Index("ix_execution_attempt_removal_authority", "removal_tombstone_ids", postgresql_using="gin"),
     )

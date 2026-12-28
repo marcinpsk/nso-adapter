@@ -10,6 +10,8 @@ from nso_adapter.nso import refusal_protocol as protocol
 from nso_adapter.nso.refusals import DefiniteRefusal, OrdinaryRejection, ProtocolFault, Unavailable, classify_error
 from tests._secret_discipline import assert_chain_free_of, assert_text_free_of, exception_chain
 
+_WRITE_BLOCKED = protocol.MESSAGES["write-blocked"].text
+
 
 def _message():
     record = protocol.refusal("vlan", protocol.row_ref("vlan", "vlan", ()), "write-blocked")
@@ -32,6 +34,8 @@ def _envelope(message, root="ietf-restconf:errors", tags=_REFUSAL_TAGS):
         (400, _envelope(_message()), "ProtocolFault"),
         (503, _envelope(_message()), "ProtocolFault"),
         (200, _envelope(_message()), "ProtocolFault"),
+        # The catalog text is part of the wire: another text is a version drift of the packages.
+        (500, _envelope(_message().replace(_WRITE_BLOCKED, "The text of an earlier catalog.")), "ProtocolFault"),
         (500, _envelope("ordinary rejection"), "Unavailable"),
         (502, _envelope("ordinary rejection"), "Unavailable"),
         (503, "opaque response", "Unavailable"),
