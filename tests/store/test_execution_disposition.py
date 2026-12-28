@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 from structlog.testing import capture_logs
 
 from nso_adapter.core.apply import encode_device_document, overlay_retained_routes
+from nso_adapter.core.execution import dispose_run
 from nso_adapter.core.projection import _row_dict
 from nso_adapter.core.static_route_reader import certified_static_route_section
 from nso_adapter.nso.apply import apply_device_intent
@@ -524,6 +525,32 @@ async def test_disposition_declines_only_an_unprepared_run(db_session, claimed):
         assert await dispose_execution_attempt(db_session, job.id, 2, token, "disposed") == "no_attempt"
         with pytest.raises(AttemptOwnershipLost):
             await dispose_execution_attempt(db_session, job.id, 1, "placeholder-successor", "disposed")
+
+
+async def test_disposition_of_an_attempt_deleted_before_its_lock_loses_ownership(db_session, rival_engine):
+    seeded = await _seed(db_session)
+    job, generation, row, state, token, origins, logical = seeded
+    attempt = await _prepare(db_session, seeded)
+    job_id, attempt_id = job.id, attempt.id
+    await db_session.commit()
+    async with async_sessionmaker(rival_engine, expire_on_commit=False)() as rival:
+        pid = await rival.scalar(sa.text("SELECT pg_backend_pid()"))
+        await db_session.execute(sa.delete(ApplyExecutionAttempt).where(ApplyExecutionAttempt.id == attempt_id))
+        task = asyncio.create_task(dispose_execution_attempt(rival, job_id, 1, token, "cancelled"))
+        try:
+            await _wait_for_block(db_session, pid)
+            await db_session.commit()
+            with pytest.raises(AttemptOwnershipLost):
+                await task
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        await rival.rollback()
+
+
+async def test_a_run_without_its_job_has_no_attempt_to_dispose(db_session):
+    assert await dispose_run(db_session, 999_999, None, "orphaned") is False
 
 
 @pytest.mark.parametrize("response", ["prepared", "refused", "protocol_fault"])
