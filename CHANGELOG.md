@@ -2,6 +2,61 @@
 
 <!-- version list -->
 
+## v2.0.2 (2026-12-28)
+
+### Bug Fixes
+
+- **recovery**: Accept a typed contributor record as a logical identity
+  ([#1970](https://github.com/marcinpsk/nso-adapter/pull/1970),
+  [`64d31f1`](https://github.com/marcinpsk/nso-adapter/commit/64d31f1f091317b1b406b920b0f2c8eb72388f12))
+
+- **recovery**: Contain an over-deep classification and an unreadable generation authority
+  ([#1970](https://github.com/marcinpsk/nso-adapter/pull/1970),
+  [`61b265e`](https://github.com/marcinpsk/nso-adapter/commit/61b265ead6c0c4ce50868925adbb8d03e4aaa250))
+
+- **recovery**: End an attempt with unreadable stored evidence alone
+  ([`b23c5db`](https://github.com/marcinpsk/nso-adapter/commit/b23c5dbb23041e1d847201f919c6e33724baad2d))
+
+- **recovery**: Keep the row fence of a failed attribution, and store only an object as
+  classification ([#1970](https://github.com/marcinpsk/nso-adapter/pull/1970),
+  [`27e4e8e`](https://github.com/marcinpsk/nso-adapter/commit/27e4e8e584b2b9c8482cf0a298301c87327c431e))
+
+- **recovery**: Refuse a wrong interface proof and an operation plane in a stored fragment
+  ([#1970](https://github.com/marcinpsk/nso-adapter/pull/1970),
+  [`f691456`](https://github.com/marcinpsk/nso-adapter/commit/f6914564bb32a1a267ac7c06a7e2272efe6a9a91))
+
+- **recovery**: Refuse each wrong container shape of a stored document
+  ([`a3072b9`](https://github.com/marcinpsk/nso-adapter/commit/a3072b92cf3c4e1abfcfc3e2dc2b266680dc0cfb))
+
+- **recovery**: Treat an attempt deleted before its lock as lost ownership
+  ([`708d643`](https://github.com/marcinpsk/nso-adapter/commit/708d643f757a8d6e120b48eec80f7a29fd860062))
+
+- **recovery**: Treat an attempt deleted before its lock as lost ownership
+  ([`8eed360`](https://github.com/marcinpsk/nso-adapter/commit/8eed36007f83f43affafba0e15b07dd767c13694))
+
+- **refusal**: Identify stored refusals by message id
+  ([`e5be3af`](https://github.com/marcinpsk/nso-adapter/commit/e5be3af1f038dae68ae5bd0b4535f6ccf728a3a7))
+
+- **store**: Contain three more stored-evidence defects per attempt
+  ([`2e7dd5d`](https://github.com/marcinpsk/nso-adapter/commit/2e7dd5d826a1b4b725414e1612722ea5cd9a580c))
+
+### Chores
+
+- **ci**: Bump https://github.com/astral-sh/ruff-pre-commit
+  ([`b6e44df`](https://github.com/marcinpsk/nso-adapter/commit/b6e44df8bbc6e91af8f48268eb4fe114b735741d))
+
+- **deps**: Bump the python-minor-patch group across 1 directory with 8 updates
+  ([`dc52734`](https://github.com/marcinpsk/nso-adapter/commit/dc527347237e612af61b16a85ed9877976324332))
+
+- **deps**: Bump types-pyyaml from 6.0.12.20261206 to 6.0.12.20261220
+  ([`f44edb0`](https://github.com/marcinpsk/nso-adapter/commit/f44edb05dea090134b760d7b5734b28ac7c60218))
+
+### Testing
+
+- **link**: Remove the races between a lock poll and a short time limit
+  ([`85b387c`](https://github.com/marcinpsk/nso-adapter/commit/85b387cf094f062179161939d1bbf77e0bfc5e88))
+
+
 ## v2.0.1 (2026-12-26)
 
 
