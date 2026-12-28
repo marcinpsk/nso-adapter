@@ -45,10 +45,12 @@ async def _claim_rows() -> list[int]:
         return list((await db.scalars(sa.select(DeviceClaim.device_id))).all())
 
 
-def _effect_budget(monkeypatch, budget_s: float) -> list[float]:
+def _effect_budget(monkeypatch, budget_s: float, before=None) -> list[float]:
     """End the budget *budget_s* after the effect starts; the steps before it keep the full budget.
 
     A slow runner then cannot spend the budget before the effect. The list gets the effect start time.
+    *before* runs after the claims and before the budget: a test takes its locks there. Do not poll for a
+    lock wait of the effect: the budget can end the wait before a slow poll sees it.
     """
     import nso_adapter.core.link as link
 
@@ -57,6 +59,8 @@ def _effect_budget(monkeypatch, budget_s: float) -> list[float]:
 
     async def effect_within(db, effect, claims, _deadline):
         if not started:
+            if before is not None:
+                await before()
             started.append(time.monotonic())
         return await real(db, effect, claims, started[0] + budget_s)
 
@@ -68,25 +72,31 @@ def _effect_budget(monkeypatch, budget_s: float) -> list[float]:
 
 
 async def test_a_deadlock_against_a_claimless_refresh_restarts_the_bind(
-    adapter_client_with_nso, rival_engine, store_engine
+    adapter_client_with_nso, rival_engine, store_engine, monkeypatch
 ):
     """A refresh holds KEY SHARE on the device and asks for a family fence the bind holds."""
     from sqlalchemy import event
     from structlog.testing import capture_logs
 
+    import nso_adapter.core.link as link
+    import nso_adapter.store.db as store_db
     from nso_adapter.store.outcome_store import _FAMILY_ORDINAL
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "deadlock"))).json()["device_id"]
     ordinal = next(iter(_FAMILY_ORDINAL.values()))
 
-    def short_deadlock_check(dbapi_connection, _record):
+    def late_deadlock_check(dbapi_connection, _record):
         cursor = dbapi_connection.cursor()
-        cursor.execute("SET deadlock_timeout = '200ms'")
+        cursor.execute("SET deadlock_timeout = '3s'")
         cursor.close()
+        dbapi_connection.commit()  # the pool's rollback would undo the setting
 
-    # The bind side checks for the deadlock well inside its 3 s lock timeout, the rival never.
-    event.listen(store_engine.sync_engine, "connect", short_deadlock_check)
+    # Each wait is checked once: the rival must wait before the check of the bind, which its lock timeouts outlast.
+    monkeypatch.setattr(link, "_LINK_LOCK_TIMEOUT_MS", 10_000)
+    monkeypatch.setattr(store_db, "ABSORBED_SPAN_LOCK_TIMEOUT_MS", 10_000)
+    monkeypatch.setattr(store_db, "ABSORBED_SPAN_STATEMENT_TIMEOUT_MS", 10_000)
+    event.listen(store_engine.sync_engine, "connect", late_deadlock_check)
     await store_engine.dispose()
     maker = async_sessionmaker(rival_engine, expire_on_commit=False)
     try:
@@ -103,7 +113,7 @@ async def test_a_deadlock_against_a_claimless_refresh_restarts_the_bind(
                 await refresh.commit()
             resp = await asyncio.wait_for(bind, timeout=30)
     finally:
-        event.remove(store_engine.sync_engine, "connect", short_deadlock_check)
+        event.remove(store_engine.sync_engine, "connect", late_deadlock_check)
 
     restarts = [record for record in logs if record["event"] == "link.pass_restarted"]
     assert [record.get("sqlstate") for record in restarts] == ["40P01"]
@@ -426,7 +436,7 @@ async def test_a_claim_release_outlasts_a_cancelled_effect_that_ends_within_its_
 
     client = adapter_client_with_nso
     device_id = (await put_link(client, 10, 5, link_body(1, "release-bound"))).json()["device_id"]
-    effect_started = _effect_budget(monkeypatch, 1.0)
+    held = asyncio.Event()
     finished: list[float] = []
 
     async def timed_bind():
@@ -435,23 +445,21 @@ async def test_a_claim_release_outlasts_a_cancelled_effect_that_ends_within_its_
         return resp
 
     maker = async_sessionmaker(rival_engine, expire_on_commit=False)
-    async with maker() as fence_holder, maker() as claim_holder:
-        await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
+    async with maker() as claim_holder:
+
+        async def hold_claim():
+            row = sa.text("SELECT 1 FROM device_claim WHERE device_id = :id FOR UPDATE")
+            assert await claim_holder.scalar(row, {"id": device_id}) == 1
+            held.set()
+
+        effect_started = _effect_budget(monkeypatch, 1.0, before=hold_claim)
         bind = asyncio.create_task(timed_bind())
-        await _wait_for_lock_wait(rival_engine)
+        await asyncio.wait_for(held.wait(), timeout=30)
         started = effect_started[0]
-        claim_lock = asyncio.create_task(
-            claim_holder.execute(
-                sa.text("SELECT 1 FROM device_claim WHERE device_id = :id FOR UPDATE"), {"id": device_id}
-            )
-        )
-        await _wait_for_lock_wait(rival_engine, count=2)
-        await claim_lock
         # The holder ends after the old 3 s release bound and inside the new one.
         await asyncio.sleep(max(0.0, started + 1.0 + 4.0 - time.monotonic()))
         await claim_holder.rollback()
         resp = await asyncio.wait_for(bind, timeout=10)
-        await fence_holder.rollback()
     assert await _claim_rows() == []
     assert resp.json()["error"]["detail"] == {"reason": "retry"}
     assert finished[0] - started >= 1.0 + 4.0
@@ -585,21 +593,23 @@ async def test_a_cancelled_effect_is_ended_even_when_its_cancel_request_is_lost(
     async def lost_cancel_request(**_kwargs):
         return None  # the network drops the CancelRequest
 
+    real_cancel = link._cancel_backend
+    effect_pids: list[int] = []
+
+    async def recorded_cancel(pid, backend_start):
+        effect_pids.append(pid)
+        await real_cancel(pid, backend_start)
+
     monkeypatch.setattr(asyncpg.connect_utils, "_cancel", lost_cancel_request)
+    monkeypatch.setattr(link, "_cancel_backend", recorded_cancel)
     maker = async_sessionmaker(rival_engine, expire_on_commit=False)
     async with rival_engine.connect() as probe, maker() as fence_holder:
         await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
         with capture_logs() as logs:
-            bind = asyncio.create_task(put_link(client, 10, 6, link_body(1, "lost-cancel", attributes=("mtu",))))
-            await _wait_for_lock_wait(rival_engine)
-            started = effect_started[0]
-            effect_pid = await probe.scalar(
-                sa.text(
-                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
-                )
-            )
-            resp = await asyncio.wait_for(bind, timeout=15)
-        elapsed = time.monotonic() - started
+            bind = put_link(client, 10, 6, link_body(1, "lost-cancel", attributes=("mtu",)))
+            resp = await asyncio.wait_for(bind, timeout=30)
+        elapsed = time.monotonic() - effect_started[0]
+        [effect_pid] = effect_pids
         gone_by = time.monotonic() + 2.0
         while time.monotonic() < gone_by:
             await probe.rollback()  # pg_stat_activity is a snapshot per transaction
@@ -665,9 +675,8 @@ async def test_a_failed_backend_cancel_still_answers_retry(adapter_client_with_n
     async with maker() as fence_holder:
         await fence_holder.execute(sa.text("SELECT 1 FROM netbox_link WHERE netbox_device_id = 10 FOR UPDATE"))
         with capture_logs() as logs:
-            request = asyncio.create_task(put_link(client, 10, 6, link_body(1, "cancel-fails", attributes=("mtu",))))
-            await _wait_for_lock_wait(rival_engine)  # the effect waits on the fence of N
-            resp = await asyncio.wait_for(request, timeout=10)
+            request = put_link(client, 10, 6, link_body(1, "cancel-fails", attributes=("mtu",)))
+            resp = await asyncio.wait_for(request, timeout=30)
         elapsed = time.monotonic() - effect_started[0]
         await fence_holder.rollback()
     assert resp.status_code == 409, resp.text
