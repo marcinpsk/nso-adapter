@@ -169,6 +169,8 @@ async def dispose_run(
     if reg is not None and reg.registered:
         await lock_claim(db, reg)
     attempt = await db.scalar(select(Job.run_attempt).where(Job.id == job_id)) if reg is None else reg.run_attempt
+    if attempt is None:
+        return False
     token = reg.token if reg is not None and reg.registered else None
     result = None
     try:

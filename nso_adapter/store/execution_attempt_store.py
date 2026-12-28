@@ -662,7 +662,8 @@ async def dispose_execution_attempt(
         .execution_options(populate_existing=True)
     )
     if (
-        attempt.job_id != job_id
+        attempt is None
+        or attempt.job_id != job_id
         or (claim_token is not None and attempt.claim_token != claim_token)
         or attempt.document_digest != generations[-1].digest
         or attempt.generation_authorities != _generation_authorities(generations)
